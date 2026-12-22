@@ -14,11 +14,11 @@ and for those who pay for research, noisy looks at the hidden lead (docs/researc
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
-from scipy.special import expit
+from scipy.special import expit, ndtri
 
 from arena import RUNS, events
 from arena.book import MAKER, MARKET, PRICE, QTY, SIDE, TAKER, Books, arrival
-from arena.market import lo
+from arena.events import ERR_CORR, lo, stream
 from arena.measure import measure
 
 T, MARKETS = events.T, 400
@@ -49,19 +49,14 @@ INSIDER_MARKETS, INSIDER_LEAD = 4, 10
 TREND_SIZE, TREND_LIMIT = 0.05, 0.1
 INFORMED_SIZE, AGGRESSION, SPEND = 0.9, 0.5, 0.25
 COPY_SIZE, COPY_LAG, COPY_LIMIT = 0.25, 200, 0.1
-MAKER_GENES = dict(half=2.0, size=0.2, shade=5.0, response=2.0, widen=50.0, pull=1)
-PULL = 50                                                 # widening this far means pulling the quotes
+MAKER_GENES = dict(half=1.0, size=0.2, shade=5.0, response=1.0, learn=0.2)
 LOOK_SD = 3.73  # lead points, a look's noise at SPEND: today's average error of 0.057 (the research design)
 STEP_VAR = 1 + events.NEWS_SIZE**2  # a tick's move when news lands
-ERR_CORR, LUCK_SD, ESTIMATE_DELAY = 0.5, 0.2, 2
+LUCK_SD, ESTIMATE_DELAY = 0.2, 2
 EPS = 1e-9  # rounding to cents has to mirror exactly between YES and NO
 
 # The random streams (events has its own, so every setting meets the same events).
 POPULATION, RETAIL, INST, ENTRY, ERRORS, ARRIVALS, NEWS_ERRORS = range(1, 8)
-
-
-def stream(seed, k):
-    return np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(k,)))
 
 
 def population(seed, maker=None):
@@ -84,7 +79,8 @@ def population(seed, maker=None):
         rank=np.zeros(PROS),
         board=np.arange(PROS) % 2,
         retail=RETAIL_MEDIAN * np.exp(RETAIL_SD * rng.standard_normal(RETAIL_ACCOUNTS)),
-        **{k: np.full(PROS, float(g[k])) for k in ("half", "shade", "response", "widen", "pull")},
+        cut=np.zeros(PROS),  # cents a maker quotes inside its own spread (the undercut test)
+        **{k: np.full(PROS, float(g[k])) for k in ("half", "shade", "response", "learn")},
     )
     for k in (MOMENTUM, CONTRARIAN):
         pop["lag"][is_kind[k]] = np.linspace(2, 30, EACH_FUND).round()
@@ -99,25 +95,8 @@ def look_sd(spend, z):
 
 
 def estimates(e, sd, rng, sign=1):
-    """Each researcher's best guess, in log-odds, tick by tick: (M, len(sd)) per tick.
-
-    A tick's look sees the lead ESTIMATE_DELAY ticks earlier, plus noise (half of its variance shared
-    in the market). Given the public news times the lead is linear and normal, so this Kalman filter is
-    exact and nothing in a researcher's own past can improve on it. sd nan: no research.
-    """
-    M, n = e["lead"].shape[1], len(sd)
-    m, P = np.repeat(sign * e["seen"][:, None], n, 1), np.repeat(e["open_var"][:, None], n, 1)
-    q, looks = 1 + events.NEWS_SIZE**2 * e["news"], np.isfinite(sd)
-    sd = np.where(looks, sd, 0.0)
-    for t in range(T):
-        s = max(t - ESTIMATE_DELAY, 0)
-        if t >= ESTIMATE_DELAY:
-            if s:
-                P = P + q[s - 1][:, None]
-            noise = sign * sd * (np.sqrt(ERR_CORR) * rng.standard_normal((M, 1)) + np.sqrt(1 - ERR_CORR) * rng.standard_normal((M, n)))
-            gain = np.where(looks, P / (P + sd**2), 0.0)
-            m, P = m + gain * (sign * e["lead"][s][:, None] + noise - m), P * (1 - gain)
-        yield lo(events.chance(m, P + q[s:t].sum(0)[:, None], T - t))
+    """Each researcher's best guess (arena.events), from looks ESTIMATE_DELAY ticks late."""
+    return events.estimates(e, sd, rng, sign, ESTIMATE_DELAY)
 
 
 def lead_at(price, left):
@@ -170,22 +149,35 @@ def forecaster_orders(estimate, ref, held, capital, size, agg):
     return limit_order(unit * (1 - agg) * (stop - now), at, at)
 
 
-def maker_quotes(centre, inventory, capital, genes, since_news):
-    """Both quotes around its own centre. since_news (markets,): ticks since news last landed."""
+def maker_doubt(centre, U, left):
+    """How many cents the price moves if the lead is off by one s.d. (U: a maker's variance of the lead)."""
+    v = events.NEWS_PROB * events.NEWS_SIZE**2 + 1  # a tick's variance, news included
+    z = ndtri(centre / 100)
+    return 100 * np.exp(-z**2 / 2) / np.sqrt(2 * np.pi) * np.sqrt(U / (v * left))
+
+
+def maker_quotes(centre, inventory, capital, genes, doubt):
+    """Both quotes around its own centre, wider the less sure it is. doubt: maker_doubt, in cents."""
     shift = genes["shade"] * np.divide(inventory, capital, out=np.zeros(capital.shape), where=capital > 0)
     c = np.clip(centre - shift, 2, 98)
-    reacting = since_news[:, None] < genes["pull"]
-    half = genes["half"] + reacting * genes["widen"]
+    half = genes["half"] * doubt - genes["cut"]
     half = np.maximum(np.minimum(half, np.minimum(c - 1, 99 - c)), 0.5)  # narrow evenly at the edges
-    n = np.rint(genes["size"] * capital * ~(reacting & (genes["widen"] >= PULL))).astype(np.int64)
+    n = np.rint(genes["size"] * capital).astype(np.int64)
     return down(c - half), n, up(c + half), n
 
 
-def maker_move(centre, net, quoted_bid, quoted_ask, response):
-    """net: contracts customers (everyone but the makers) bought minus sold. Never reads a price."""
+def maker_flow(net, quoted_bid, quoted_ask):
+    """Order flow, -1..1: what customers (everyone but the makers) bought minus sold (net contracts), as
+    a share of what makers had quoted on that side."""
     quoted = np.where(net > 0, quoted_ask, quoted_bid)
     f = np.divide(net, quoted, out=np.sign(net).astype(float), where=quoted > 0)
-    return np.clip(centre + response * np.clip(f, -1, 1)[:, None], 1, 99)
+    return np.clip(f, -1, 1)
+
+
+def maker_learn(centre, U, flow, doubt, genes):
+    """Its centre and variance after a tick's trades. Never reads a price."""
+    f = flow[:, None]
+    return np.clip(centre + genes["response"] * doubt * f, 1, 99), U * (1 - genes["learn"] * np.abs(f))
 
 
 def retail_money(pop, orders):
@@ -299,17 +291,17 @@ def run(pop, orders, seed, targets=None, without=(), insiders=False, event=None,
     ioc = np.ones(N, bool)
     ioc[fc] = ioc[mm] = ioc[INSIDERS] = False
     is_mm = np.isin(np.arange(N), mm)
-    genes = {k: pop[k][mm] for k in ("half", "size", "shade", "response", "widen", "pull")}
+    genes = {k: pop[k][mm] for k in ("half", "size", "shade", "response", "learn", "cut")}
 
     arrivals = stream(seed, ARRIVALS)
     ref = np.clip(100 * opening, 1, 99)  # what rules call the price: the last tick's average trade
     arrived_at = ref[:, None].copy()  # the price when institutions' orders arrived
     centre = np.repeat(ref[:, None], len(mm), axis=1)
-    since_news = np.full(M, T)
+    U = np.repeat(e["open_var"][:, None], len(mm), axis=1)  # each maker's variance of the lead
     logs, seen = np.empty((T, M)), np.empty((T, M, len(watched)))
     prices = np.empty((T + 1, M))
     prices[0] = ref / 100
-    volume, two_sided = np.zeros(M, np.int64), np.empty((T, M), bool)
+    volume, two_sided, spread = np.zeros(M, np.int64), np.empty((T, M), bool), np.full((T, M), np.nan)
     expected = np.zeros(M * N)
     by_side = np.zeros((2, 2))  # makers, takers: sum of return per contract, contracts
     steps = []
@@ -329,7 +321,9 @@ def run(pop, orders, seed, targets=None, without=(), insiders=False, event=None,
         logs[t] = lo(ref / 100)
         now = logs[t][:, None]
         landed = news[t - 1] if t else np.zeros(M, bool)
-        since_news = np.where(landed, 0, since_news + 1)
+        if t:
+            U = U + (1 + events.NEWS_SIZE**2 * landed)[:, None]
+        doubt = maker_doubt(centre, U, T - t)
 
         if len(trend):
             move = now - logs[np.maximum(t - pop["lag"][trend], 0)].T
@@ -358,7 +352,7 @@ def run(pop, orders, seed, targets=None, without=(), insiders=False, event=None,
             post(INSIDERS, forecaster_orders(est, ref, sh[:, INSIDERS], cap[:, INSIDERS], INFORMED_SIZE, 0.9))
         todo = inst_side * np.rint((inst_size - np.abs(sh[:, INSTITUTIONS])) / (T - t))
         market_order(INSTITUTIONS, todo, INST_LIMIT, arrived_at)  # never from the last trade: that's its own
-        quote = maker_quotes(centre, sh[:, mm], cap[:, mm], genes, since_news)
+        quote = maker_quotes(centre, sh[:, mm], cap[:, mm], genes, doubt)
         post(mm, quote)
         quoted_bid = np.minimum(quote[1], books.cash[:, mm] // quote[0]).sum(1)
         quoted_ask = np.minimum(quote[3], (books.cash[:, mm] + 100 * sh[:, mm]) // (100 - quote[2])).sum(1)
@@ -378,7 +372,7 @@ def run(pop, orders, seed, targets=None, without=(), insiders=False, event=None,
 
         if trace:
             steps.append(dict(bid=bid, bid_n=bid_n, ask=ask, ask_n=ask_n, shares=sh.copy(),
-                              ref=ref.copy(), centre=centre.copy()))
+                              ref=ref.copy(), centre=centre.copy(), doubt=doubt))
         fills = books.step(bid, bid_n, ask, ask_n, ioc, arrival(arrivals, speed, M))
         if trace:
             steps[-1]["fills"] = fills
@@ -394,7 +388,7 @@ def run(pop, orders, seed, targets=None, without=(), insiders=False, event=None,
         # Order flow: whichever way a customer took (even from another customer), or rested when a maker crossed to it.
         customer = np.where(~is_mm[taker], side * q, np.where(is_mm[maker], 0, -side * q))
         net = np.bincount(fm, customer, M)
-        centre = maker_move(centre, net, quoted_bid, quoted_ask, genes["response"])
+        centre, U = maker_learn(centre, U, maker_flow(net, quoted_bid, quoted_ask), doubt, genes)
         value = 100 * truth[t, fm]
         edge = side * q * (value - price) / 100
         expected += np.bincount(fm * N + taker, edge, M * N) - np.bincount(fm * N + maker, edge, M * N)
@@ -406,6 +400,7 @@ def run(pop, orders, seed, targets=None, without=(), insiders=False, event=None,
         ref = np.divide(money, vol, out=ref.copy(), where=vol > 0)
         b, a = books.best.T
         two_sided[t] = both = (b > 0) & (a < 100)
+        spread[t] = np.where(both, a - b, np.nan)
         prices[t + 1] = np.where(both, (b + a) / 2, ref) / 100
 
     final = books.settle(outcome)
@@ -418,7 +413,7 @@ def run(pop, orders, seed, targets=None, without=(), insiders=False, event=None,
     account_gain = np.zeros(len(left), np.int64)
     np.add.at(account_gain, plan["who"], gain[plan["market"], slot_col])
     return dict(prices=prices, truth=truth, news=news, outcome=outcome, volume=volume, two_sided=two_sided,
-                budget=budget, final=final, cash=books.cash, shares=books.shares, research=research,
+                spread=spread, opening=opening, budget=budget, final=final, cash=books.cash, shares=books.shares, research=research,
                 expected=expected.reshape(M, N), wallet_profit=wallet_profit, wallet_capital=wallet_capital,
                 account_spent=start_money - left, account_gain=account_gain, plan=plan, by_side=by_side, trace=steps)
 
@@ -428,18 +423,21 @@ def run(pop, orders, seed, targets=None, without=(), insiders=False, event=None,
 VOLUME = 9000                              # contracts in the median market (Kalshi: $8,982 staked by both sides)
 RETAIL_CONTRACTS = RETAIL_SHARE * VOLUME   # what retail fills in the median market; total volume is only checked
 MOST_ORDERS, FEWEST_ORDERS = 640.0, RETAIL_ACCOUNTS / MARKETS
-TRAIN, VALIDATE, FRESH = (10000, 10002), (11000, 11004), (12000, 12010)  # spent by gate 2: seal new ones before a new gate
+TRAIN, VALIDATE, FRESH = (40000, 40002), (41000, 41004), (42000, 42010)  # the third gate's; gates 1-2 spent 10000-12009
+MOST_SPREAD = 6  # cents: the third gate's limit
 START_ORDERS, RETAIL_TOLERANCE, TRIES = 40.0, 0.03, 8
-GRID = dict(half=(1, 2, 3, 4, 6, 10), size=(0.05, 0.1, 0.2, 0.5), shade=(0, 2, 5, 10, 20),
-            response=(0.5, 1, 2, 4, 8), widen=(0, 3, 50), pull=(1, 3, 5))
+GRID = dict(half=(0.25, 0.5, 1, 1.5, 2, 3), size=(0.05, 0.1, 0.2, 0.5), shade=(0, 2, 5, 10, 20),
+            response=(0.1, 0.25, 0.5, 1, 2), learn=(0.02, 0.05, 0.1, 0.2, 0.5))
 TRIED, SHORTLIST, WORKERS = 90, 6, 4
 INFORMED = ("forecaster", "news")
 
 
 def trial(job):
     """One seed, one maker setting: a warm-up generation for the leaderboard, then the one measured."""
-    maker, orders, seed, without = job
+    maker, orders, seed, without, undercut = job
     pop = population(seed, maker)
+    if undercut:
+        pop["cut"][np.flatnonzero(pop["kind"] == MARKET_MAKER)[0]] = 1.0
     warm = run(pop, orders, [seed, 0], without=without)
     r = run(pop, orders, [seed, 1], targets=targets(pop, warm["wallet_profit"], warm["wallet_capital"]), without=without)
     m = measure({**r, "truth": np.clip(r["truth"], 0.01, 0.99)})  # prices can't leave 1..99c
@@ -450,7 +448,9 @@ def trial(job):
     roles["retail"] = r["expected"][:, FIXED:].sum(1), gain[:, FIXED:].sum(1)
     winners = np.r_[r["account_gain"] / 100, r["wallet_profit"]]
     winners = np.sort(winners[winners > 0])[::-1]
-    return dict(volume=r["volume"], two_sided=r["two_sided"].mean(), gap=m["gap"], calibration=m["calibration"],
+    return dict(volume=r["volume"], two_sided=r["two_sided"].mean(), gap=m["gap"], spread=np.nanmedian(r["spread"]),
+                hold_gap=np.abs(r["opening"].clip(0.01, 0.99) - r["truth"].clip(0.01, 0.99)).mean(),
+                first_maker=r["expected"][:, np.flatnonzero(kind == MARKET_MAKER)[0]].mean(), calibration=m["calibration"],
                 slope=m["extremity_slope"], longshot=m["longshot_overpricing"], news=m["news_response"][[0, 4, 19]],
                 retail_filled=np.abs(r["shares"][:, FIXED:]).sum(1),
                 roles=roles, no_institution=~r["budget"][:, INSTITUTIONS].any(1), research={name: r["research"][on].sum() / 100 for name, on in each.items()},
@@ -470,15 +470,16 @@ def maker_profit(runs, only=None):
     return np.mean(by_seed), np.std(by_seed, ddof=1) / np.sqrt(len(by_seed))
 
 
-def trials(pool, makers, orders, seeds, without=()):
+def trials(pool, makers, orders, seeds, without=(), undercut=False):
     """One summary per maker setting, over a range of seeds. orders: retail's, for all or for each setting."""
-    jobs = [(g, n, s, without) for g, n in zip(makers, np.broadcast_to(orders, len(makers))) for s in range(*seeds)]
+    jobs = [(g, n, s, without, undercut) for g, n in zip(makers, np.broadcast_to(orders, len(makers))) for s in range(*seeds)]
     got, n = list(pool.map(trial, jobs)), seeds[1] - seeds[0]
     out = []
     for i, g in enumerate(makers):
         rs = got[i * n:(i + 1) * n]
         profit, se = maker_profit(rs)
-        out.append(dict(maker=g, runs=rs, two_sided=np.mean([r["two_sided"] for r in rs]), gap=np.mean([r["gap"] for r in rs]),
+        out.append(dict(maker=g, runs=rs, two_sided=np.mean([r["two_sided"] for r in rs]),
+                        spread=np.mean([r["spread"] for r in rs]), gap=np.mean([r["gap"] for r in rs]),
                         volume=np.median(np.concatenate([r["volume"] for r in rs])),
                         retail=np.median(np.concatenate([r["retail_filled"] for r in rs])),
                         profit=profit, se=se))
@@ -486,8 +487,11 @@ def trials(pool, makers, orders, seeds, without=()):
 
 
 def best_first(tried):
-    """Pre-registered: most maker profit among two-sided books; if there are none, most profit."""
-    return sorted(tried, key=lambda r: (r["two_sided"] > 0.8, r["profit"]), reverse=True)
+    """Pre-registered: of the two-sided books whose makers pay for themselves, the narrowest spread; then
+    the rest by profit. (Taking the most profitable picks a cartel: every maker is searched as one.)"""
+    pays = [r["two_sided"] > 0.8 and r["profit"] > 2 * r["se"] for r in tried]
+    order = sorted(range(len(tried)), key=lambda i: (not pays[i], tried[i]["spread"] if pays[i] else -tried[i]["profit"]))
+    return [tried[i] for i in order]
 
 
 def equal_retail(filled, n):
@@ -546,13 +550,13 @@ def search():
         print(f"== {title}", flush=True)
         for r in rows:
             print(f"  {r['maker']}, {r['orders']:.1f} orders: makers {r['profit']:+.2f} +- {r['se']:.2f} a market, "
-                  f"two-sided {r['two_sided']:.0%}, gap {r['gap']:.3f}, volume {r['volume']:,.0f}, retail {r['retail']:,.0f}", flush=True)
+                  f"spread {r['spread']:.1f}c, two-sided {r['two_sided']:.0%}, gap {r['gap']:.3f}, volume {r['volume']:,.0f}, retail {r['retail']:,.0f}", flush=True)
     chosen, orders = {k: float(v) for k, v in again[0]["maker"].items()}, again[0]["orders"]
     for k, v in chosen.items():
         if v == max(GRID[k]):
             print(f"warning: {k} = {v:g} is the most the grid allows, so a better setting may lie beyond it")
     np.savez(RUNS / "stage3_setting.npz", orders=orders, **chosen,
-             tried=np.array([[*r["maker"].values(), r["profit"], r["se"], r["two_sided"], r["gap"], r["volume"]] for r in tried], float))
+             tried=np.array([[*r["maker"].values(), r["profit"], r["se"], r["two_sided"], r["spread"], r["gap"], r["volume"]] for r in tried], float))
     print(f"chosen {chosen}, {orders:.1f} retail orders a market: saved runs/stage3_setting.npz")
 
 
@@ -561,20 +565,18 @@ def slowdown(pop, orders):
     from time import perf_counter
 
     from arena import evolve
-    from arena.market import simulate
+    from arena.market import draw_events, simulate
 
     old, ratios = dict(np.load(RUNS / "pop.npz")), []
     run(pop, orders, 0)  # compile first
     t = targets(pop, np.arange(106.0), np.r_[np.full(103, 1000.0), np.zeros(3)])
     for seed in range(8):  # alternate which market goes first
-        rng = np.random.default_rng([seed, 1])
-        z = (np.sqrt(evolve.ERR_CORR) * rng.standard_normal((MARKETS, 1))
-             + np.sqrt(1 - evolve.ERR_CORR) * rng.standard_normal((MARKETS, evolve.N_EVO)))
         took = {}
         for name in ("now", "book") if seed % 2 else ("book", "now"):
             start = perf_counter()
             if name == "now":
-                simulate(evolve.make_orders(old, z * old["sigma"]), evolve.WALLETS, n_markets=MARKETS, seed=seed)
+                event = draw_events(MARKETS, seed)
+                simulate(evolve.make_orders(old, evolve.Estimates(old, event, seed)), evolve.WALLETS, n_markets=MARKETS, seed=seed, event=event)
             else:
                 run(pop, orders, seed, targets=t)
             took[name] = perf_counter() - start
@@ -591,6 +593,7 @@ def gate():
     with ProcessPoolExecutor(WORKERS) as pool:
         r = trials(pool, [maker], orders, FRESH)[0]
         blind = trials(pool, [maker], orders, FRESH, INFORMED)[0]
+        cut = trials(pool, [maker], orders, FRESH, undercut=True)[0]
     runs = r["runs"]
 
     def mean(key):
@@ -610,16 +613,23 @@ def gate():
     print(f"not like for like: retail accounts losing {mean('losers'):.0%}, top 1% of winners take {mean('top1'):.0%}")
     # The design fails if makers live on a subsidy. A role in 15% of markets once paid for all of them.
     alone, alone_se = maker_profit(runs, "no_institution")
+    hold = np.mean([x["hold_gap"] for x in runs])
+    gains = np.array([a["first_maker"] - b["first_maker"] for a, b in zip(cut["runs"], runs)])  # paired by seed
+    gains_se = gains.std(ddof=1) / np.sqrt(len(gains))
     results = [
         ("under 5x slower, every strategy running", speed < 5, f"{speed:.2f}x (slowest {slowest:.2f}x)"),
         ("book two-sided on over 80% of ticks", r["two_sided"] > 0.8, f"{r['two_sided']:.1%}"),
-        ("gap under half of that without informed traders", r["gap"] < blind["gap"] / 2, f"{r['gap']:.3f} vs {blind['gap']:.3f}"),
+        ("gap under half of holding the opening price", r["gap"] < hold / 2, f"{r['gap']:.3f} vs {hold:.3f} (without informed traders {blind['gap']:.3f})"),
+        (f"median spread at most {MOST_SPREAD}c", r["spread"] <= MOST_SPREAD, f"{r['spread']:.1f}c"),
+        ("no profitable undercut", gains.mean() <= 2 * gains_se, f"one maker 1c tighter: {gains.mean():+.2f} +- {gains_se:.2f} a market"),
         ("makers pay for themselves on fresh seeds", r["profit"] > 2 * r["se"], f"{r['profit']:+.2f} +- {r['se']:.2f} a market"),
         ("...without a subsidy: also where no institution trades", alone > 2 * alone_se, f"{alone:+.2f} +- {alone_se:.2f} a market"),
     ]
     for name, ok, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
-    print("stage 3 gate passed" if all(ok for _, ok, _ in results) else "STAGE 3 GATE FAILED")
+    if not all(ok for _, ok, _ in results):
+        raise SystemExit("STAGE 3 GATE FAILED")
+    print("stage 3 gate passed")
 
 
 def run_checks():
@@ -637,7 +647,7 @@ def run_checks():
         return np.random.default_rng([11, k])
 
     def genes(**kw):
-        g = dict(half=2.0, size=0.2, shade=5.0, response=2.0, widen=50.0, pull=1)
+        g = dict(half=1.0, size=0.2, shade=5.0, response=1.0, learn=0.2, cut=0.0)
         g.update(kw)
         return {k: np.array([v]) for k, v in g.items()}
 
@@ -661,38 +671,53 @@ def run_checks():
         assert c[0] == 5 and c[1] == c[2] and c[3] == c[4] and c[5] == c[6] and c.min() >= 1, c
 
     @case
-    def maker_quotes_stand_still_without_trades_news_or_inventory_change():
+    def maker_quotes_stand_still_without_trades_doubt_or_inventory_change():
         g, centre, inv, cap = genes(), np.array([[60.0]]), np.array([[30]]), np.array([[100.0]])
-        first = maker_quotes(centre, inv, cap, g, np.array([T]))
+        U, doubt = np.array([[50.0]]), np.array([[4.0]])
+        first = maker_quotes(centre, inv, cap, g, doubt)
         for _ in range(5):
-            centre = maker_move(centre, np.zeros(1), np.full(1, 20.0), np.full(1, 20.0), g["response"])
-            again = maker_quotes(centre, inv, cap, g, np.array([T]))
-            assert all(np.array_equal(a, b) for a, b in zip(first, again)), "quotes moved by themselves"
+            centre, U = maker_learn(centre, U, maker_flow(np.zeros(1), np.full(1, 20.0), np.full(1, 20.0)), doubt, g)
+            assert all(np.array_equal(a, b) for a, b in zip(first, maker_quotes(centre, inv, cap, g, doubt))), "quotes moved by themselves"
+        assert U[0, 0] == 50, "learned from nothing"
         assert (first[0][0, 0] + first[2][0, 0]) / 2 < 60, "long inventory should shade down"
 
     @case
-    def maker_centre_follows_only_order_flow():
-        centre, r = np.array([[60.0], [60.0], [60.0], [60.0], [98.5]]), np.array([4.0])
-        moved = maker_move(centre, np.array([50.0, -25, 500, 7, 500]), np.array([50.0, 100, 50, 0, 50]),
-                           np.array([100.0, 100, 100, 0, 100]), r)
+    def maker_learns_only_from_order_flow():
+        flow = maker_flow(np.array([50.0, -25, 500, 7, 500]), np.array([50.0, 100, 50, 0, 50]), np.array([100.0, 100, 100, 0, 100]))
+        assert np.allclose(flow, [0.5, -0.25, 1, 1, 1]), flow
+        moved, U = maker_learn(np.array([[60.0], [60], [60], [60], [98.5]]), np.full((5, 1), 100.0), flow, np.full((5, 1), 4.0), genes())
         assert np.allclose(moved[:, 0], [62, 59, 64, 64, 99]), moved[:, 0]
+        assert np.allclose(U[:, 0], [90, 95, 80, 80, 80]), U[:, 0]
 
     @case
-    def maker_news_reaction_has_no_direction():
+    def maker_doubt_is_the_price_move_of_one_sd():
+        for price, U, left in ((50, 1.0, 100), (80, 4.0, 60), (10, 1.0, 150)):
+            m = lead_at(price / 100, left)
+            real = 100 * (events.probability(m + np.sqrt(U), left) - events.probability(m - np.sqrt(U), left)) / 2
+            got = maker_doubt(np.array([[float(price)]]), np.array([[U]]), left)[0, 0]
+            assert abs(got / real - 1) < 0.1, (price, U, left, got, real)  # news isn't quite normal
+
+    @case
+    def maker_widens_with_doubt_and_has_no_direction():
         centre, inv, cap = np.array([[50.0]]), np.array([[0]]), np.array([[100.0]])
-        calm = maker_quotes(centre, inv, cap, genes(widen=3.0, pull=2), np.array([2]))
-        wide = maker_quotes(centre, inv, cap, genes(widen=3.0, pull=2), np.array([1]))
-        assert (calm[0][0, 0], calm[2][0, 0], wide[0][0, 0], wide[2][0, 0]) == (48, 52, 45, 55), (calm, wide)
-        gone = maker_quotes(centre, inv, cap, genes(widen=50.0, pull=2), np.array([0]))
-        assert not gone[1].any() and not gone[3].any(), "should have pulled both quotes"
+        q = [maker_quotes(centre, inv, cap, genes(cut=cut), np.array([[d]])) for d, cut in ((2.0, 0.0), (5.0, 0.0), (5.0, 1.0))]
+        assert [(b[0, 0], a[0, 0]) for b, _, a, _ in q] == [(48, 52), (45, 55), (46, 54)], q
+
+    @case
+    def search_takes_the_narrowest_spread_that_pays():
+        def row(name, profit, se, spread, sided=0.95):
+            return dict(maker=name, profit=profit, se=se, spread=spread, two_sided=sided)
+        rows = [row("cartel", 90, 1, 20), row("fair", 5, 1, 4), row("noise", 1, 1, 2), row("one-sided", 50, 1, 1, 0.5)]
+        assert [r["maker"] for r in best_first(rows)] == ["fair", "cartel", "one-sided", "noise"]
+        assert best_first(rows[2:])[0]["maker"] == "one-sided", "nothing qualifies: most profit first"
 
     @case
     def maker_quotes_mirror_and_narrow_evenly_at_the_edges():
         c = np.array([[1.0], [2], [3], [3.4], [10], [50.25], [96.6], [98], [99]])
         inv, cap = np.array([[0]] * 9), np.full((9, 1), 100.0)
-        g = genes(half=4.0)
-        b, n, a, m = maker_quotes(c, inv, cap, g, np.full(9, T))
-        b2, n2, a2, m2 = maker_quotes(100 - c, inv, cap, g, np.full(9, T))
+        g, doubt = genes(half=4.0), np.ones((9, 1))
+        b, n, a, m = maker_quotes(c, inv, cap, g, doubt)
+        b2, n2, a2, m2 = maker_quotes(100 - c, inv, cap, g, doubt)
         assert np.array_equal(b, 100 - a2) and np.array_equal(a, 100 - b2) and np.array_equal(n, m2), "not mirror images"
         assert (b >= 1).all() and (a <= 99).all() and (a > b).all() and (b[2, 0], a[2, 0]) == (1, 5), (b, a)
 
@@ -876,7 +901,7 @@ def run_checks():
             net = np.bincount(m, customer, MARKETS)
             step = (after - s["centre"])[:, 0]
             assert not step[net == 0].any(), "moved with no customer trades"
-            assert (step * net >= 0).all() and (np.abs(step) <= base["response"][mm[0]] + 1e-9).all(), "moved the wrong way"
+            assert (step * net >= 0).all() and (np.abs(step) <= base["response"][mm[0]] * s["doubt"][:, 0] + 1e-9).all(), "moved the wrong way"
             free = (net != 0) & (s["centre"][:, 0] > 1) & (s["centre"][:, 0] < 99)
             assert step[free].all(), "ignored a customer's trade"
             still += (net == 0).sum()

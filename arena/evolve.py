@@ -18,9 +18,10 @@ import time
 from collections import defaultdict
 
 import numpy as np
+from scipy.special import expit
 
-from arena import FIGURES, RUNS
-from arena.market import lo, simulate
+from arena import FIGURES, RUNS, events
+from arena.market import EVOLUTION, RESEARCH, draw_events, lo, simulate, stream
 from arena.measure import SCALARS, dashboard, measure, perfect
 
 TREND, FORECAST, WATCH = 0, 1, 2
@@ -33,13 +34,14 @@ N_MARKETS = 400     # at 100, a bot's fitness was ~half luck (rank agreement 0.5
 PUNTER_SIZE = 5.0   # punters' random trade size: the "food" the strategy bots compete for
 INSIDER_LEAD = 10  # insiders see the true probability this many ticks ahead
 INSIDER_SIZE = 200  # insider holds this many shares per unit of log-odds mispricing
-INFO_COST = 0.05    # forecaster fee per market = INFO_COST / sigma**2 (accuracy isn't free)
+PRICE = 0.6         # dollars a market for research with looks of noise LOOK_SD (accuracy isn't free);
+                    # a forecaster pays PRICE * LOOK_SD / its look noise
+LOOK_SD = 3.73      # lead points: the noise that gives an average error of 0.057 (docs/research-error-design.md)
+LOOK_MIN, LOOK_MAX = 0.05, 500.0
 N_DIE = 20          # bottom 20% replaced each generation
 TOURNAMENT = 3
 SWITCH_PROB = 0.05  # chance a child switches between trend follower and forecaster
-ERR_CORR = 0.5      # share of forecaster error variance that's common to everyone in a market
-                    # (same data, same models); with 0, 50 independent errors average out and
-                    # the market is unrealistically close to perfect
+SNAPSHOTS = 5       # populations saved from the last fifth of a run: one is a single point of a boom-bust cycle
 FEE = 0.0           # per share traded; a 1c fee (`python -m arena.evolve --fee 0.01`) left forecasters ~zero profit
 ALPHA_MAX = 100     # size cap; uncapped, forecaster size drifted from 13 to ~1000 and switched
                     # giants turned into momentum bots that caused fake bubbles
@@ -47,7 +49,8 @@ RANK_STEP = 0.05    # mutation s.d. of a watcher's leaderboard spot (0 = top, 1 
 WATCH_LAG_MAX = 200  # a watcher may look back a whole market (200 ticks), i.e. copy the whole position
 
 
-def random_population(rng, watchers=False):
+def random_population(rng, watchers=False, race=False):
+    """race: forecasters start with research of any quality (it then evolves); otherwise all buy the same."""
     kind = rng.integers(0, 3 if watchers else 2, N_EVO)
     # Trend bots: + momentum, - contrarian. They send market orders that all land in the same
     # batch, so they start small; at size 20 their combined orders whipped the price every tick.
@@ -55,11 +58,12 @@ def random_population(rng, watchers=False):
     alpha = np.where(kind == FORECAST, np.abs(rng.normal(0, 20, N_EVO)), rng.normal(0, 2, N_EVO))
     pop = dict(kind=kind, alpha=alpha,
                lag=rng.integers(1, 31, N_EVO),                          # trend/watcher lookback, ticks
-               sigma=np.exp(rng.uniform(np.log(0.1), np.log(2), N_EVO)))  # forecaster error, log-odds
+               look=np.exp(rng.uniform(np.log(0.5), np.log(200), N_EVO)) if race  # forecaster's look noise,
+               else np.full(N_EVO, LOOK_SD),                                      # lead points
+               age=np.zeros(N_EVO, int))                               # generations lived (0 = no record of its own yet)
     if watchers:
         pop.update(rank=rng.uniform(0, 1, N_EVO),      # leaderboard spot: 0 top, 1 bottom
                    board=rng.integers(0, 2, N_EVO),    # ranked by 0: profit, 1: profit per unit of risk
-                   age=np.zeros(N_EVO, int),           # generations lived (0 = no record of its own yet)
                    target=np.full(N_EVO, -1))          # wallet watched this generation (-1: none yet)
     return pop
 
@@ -89,7 +93,38 @@ def targets(pop, profit):
     return out
 
 
-def make_orders(pop, err):
+def research_cost(look):
+    """Dollars a market for research with looks of this noise."""
+    return PRICE * LOOK_SD / look
+
+
+class Estimates:
+    """What every forecaster in a population believes, tick by tick: est(t) is (M, forecasters), in
+    log-odds, plus a last column for a dropped-in trader if extra (its look noise) is given.
+
+    Each is the best guess from that forecaster's own noisy looks at the lead (arena.events), so
+    nothing in its past improves on it.
+    """
+    def __init__(self, pop, event, seed, extra=None):
+        looks = pop["look"][pop["kind"] == FORECAST]
+        self.sd = looks if extra is None else np.r_[looks, extra]
+        self.source = events.estimates(event, self.sd, stream(seed, RESEARCH))
+        self.truth, self.t, self.now = event["truth"], -1, None
+        self.sq = np.zeros(len(self.sd))  # squared error of the probability, summed over ticks
+
+    def __call__(self, t):
+        if t != self.t:
+            assert t == self.t + 1, "estimates come one tick at a time"
+            self.t, self.now = t, next(self.source)
+            self.sq += ((expit(self.now) - self.truth[t][:, None]) ** 2).mean(0)
+        return self.now
+
+    def error(self):
+        """Each one's average error (root mean square, in probability) so far."""
+        return np.sqrt(self.sq / (self.t + 1))
+
+
+def make_orders(pop, est):
     """Order function for simulate(): evolving bots, then punters, then insiders.
 
     Strategy bots and insiders hold a target position and trade the difference:
@@ -97,7 +132,7 @@ def make_orders(pop, err):
     target size x (estimate - clearing log-odds), so they never chase the price past their estimate;
     watchers target alpha x (watched wallet's position now - lag ticks ago) as a market order.
     """
-    is_trend = pop["kind"] == TREND
+    is_trend, fc = pop["kind"] == TREND, np.flatnonzero(pop["kind"] == FORECAST)
     ev, ins = slice(0, N_EVO), slice(N_EVO + N_PUNT, None)
     w = np.flatnonzero(pop["kind"] == WATCH)
     if len(w):
@@ -111,7 +146,7 @@ def make_orders(pop, err):
         d, a, e = np.zeros(shares.shape), np.zeros(shares.shape), np.zeros(shares.shape)
         d[:, ev] = np.where(is_trend, pop["alpha"] * (now[:, None] - past), 0) - shares[:, ev]
         a[:, ev] = np.where(pop["kind"] == FORECAST, np.abs(pop["alpha"]), 0)
-        e[:, ev] = lo(truth[t])[:, None] + err
+        e[:, fc] = est(t)[:, :len(fc)]
         if len(w):
             if t == 0:
                 seen["pos"] = np.zeros((len(truth), len(now), len(cols)))
@@ -132,14 +167,14 @@ def labels(pop):
     return np.select([pop["kind"] == FORECAST, pop["kind"] == WATCH], [2, np.where(up, 3, 4)], np.where(up, 0, 1))
 
 
-def next_generation(pop, fitness, rng, watch_step=1.0):
+def next_generation(pop, fitness, rng, watch_step=1.0, race=False):
     if "rank" in pop:
         # Watchers often end a generation on exactly 0 (watching wallets that hold nothing), and
         # argsort orders ties by column, so the low columns would always die first and the high
         # ones never. Break ties at random. (Without watchers no two profits are ever equal.)
         order = np.lexsort((rng.random(N_EVO), fitness))
     else:
-        order = np.argsort(fitness)
+        order = np.argsort(fitness, kind="stable")
     dead, alive = order[:N_DIE], order[N_DIE:]
     picks = rng.choice(alive, (N_DIE, TOURNAMENT))
     parents = picks[np.arange(N_DIE), np.argmax(fitness[picks], 1)]
@@ -153,7 +188,10 @@ def next_generation(pop, fitness, rng, watch_step=1.0):
                                  -ALPHA_MAX, ALPHA_MAX)
     lag_step = rng.integers(-3, 4, N_DIE)
     pop["lag"][dead] = np.clip(lag + lag_step, 1, 50)
-    pop["sigma"][dead] = np.clip(pop["sigma"][dead] * np.exp(rng.normal(0, 0.2, N_DIE)), 0.02, 5)
+    if race:
+        pop["look"][dead] = np.clip(pop["look"][dead] * np.exp(rng.normal(0, 0.4, N_DIE)), LOOK_MIN, LOOK_MAX)
+    pop["age"] += 1
+    pop["age"][dead] = 0
     flip = dead[rng.random(N_DIE) < SWITCH_PROB]
     if "rank" not in pop:  # two species: trend bots and forecasters
         pop["kind"][flip] = 1 - pop["kind"][flip]
@@ -177,80 +215,96 @@ def next_generation(pop, fitness, rng, watch_step=1.0):
     if "lock" in pop:
         swap = dead[rng.random(N_DIE) < SWITCH_PROB]
         pop["lock"][swap] = 1 - pop["lock"][swap]
-    pop["age"] += 1
-    pop["age"][dead] = 0
     return pop
 
 
-def drop_in(pop, make_agent, n_markets, seed, sigma=None, size=None):
+def forecaster(base, est, size):
+    """make_agent for drop_in: a plain forecaster."""
+    def fn(t, price_hist, truth, shares, rng):
+        d, a, e = base(t, price_hist, truth, shares, rng)
+        d[:, -1], a[:, -1], e[:, -1] = -shares[:, -1], size, est(t)[:, -1]
+        return d, a, e
+    return fn
+
+
+def drop_in(pop, make_agent, n_markets, seed, look=None, size=None):
     """Run an evolved population with one extra trader in the last column, and score it.
 
-    make_agent(base_fn, err, sigma, size) returns the full order function. err (M, 1) is an
-    estimate error like a forecaster's (shared part in common with the population), for the median
-    forecaster's accuracy sigma; size is the median forecaster's size (either can be fixed by
-    passing it). Agents that need neither ignore them. Returns the trader's expected profit per
-    market and the simulation (with r["trades"], its trades per tick): each trade is
-    valued at the true probability when it was made instead of at the final 0/1 outcome, which has
-    about the same average (see "Known issues" in the README) but removes the luck of how each
-    market resolved (most of the noise).
+    make_agent(base_fn, est, size) returns the full order function; est(t)[:, -1] is the extra
+    trader's own research, as good as the median forecaster's; size is the median forecaster's size
+    (either can be fixed by passing it). Agents that need neither ignore them. Returns the trader's
+    expected profit per market and the simulation, with r["trades"] (its trades per tick) and
+    r["research"] (what that research costs a market, not deducted: a copier doesn't buy it).
+
+    Expected profit: each trade is valued at the true probability when it was made instead of at the
+    final 0/1 outcome. That has the same average but removes the luck of how each market resolved.
     """
     fc = pop["kind"] == FORECAST
-    sigma = np.median(pop["sigma"][fc]) if sigma is None else sigma
+    look = np.median(pop["look"][fc]) if look is None else look
     size = np.median(np.abs(pop["alpha"][fc])) if size is None else size
-    rng = np.random.default_rng(seed)
-    z = np.sqrt(ERR_CORR) * rng.standard_normal((n_markets, 1)) \
-        + np.sqrt(1 - ERR_CORR) * rng.standard_normal((n_markets, N_EVO + 1))
-    fn = make_agent(make_orders(pop, z[:, :N_EVO] * pop["sigma"]), z[:, N_EVO:] * sigma, sigma, size)
+    event = draw_events(n_markets, seed)
+    est = Estimates(pop, event, seed, extra=look)
+    fn = make_agent(make_orders(pop, est), est, size)
     pos = []
 
     def recorded(t, price_hist, truth, shares, rng):
         pos.append(shares[:, -1].copy())  # its position before this tick's trade
         return fn(t, price_hist, truth, shares, rng)
-    r = simulate(recorded, N_EVO + N_PUNT + 1, n_markets=n_markets, seed=seed)
+    r = simulate(recorded, N_EVO + N_PUNT + 1, n_markets=n_markets, seed=seed, event=event)
     trades = np.diff(np.vstack(pos + [r["shares"][:, -1]]), axis=0)  # (T, M)
     # Bookkeeping check (no fees here): valuing trades at the outcome gives the real profit.
     assert np.allclose((trades * (r["outcome"] - r["fills"])).sum(0), r["profit"][:, -1])
-    r["trades"] = trades
+    r["trades"], r["research"] = trades, research_cost(look)
     return (trades * (r["truth"][:-1] - r["fills"])).sum(0), r
 
 
-def evolve(generations=300, seed=0, fee=FEE, progress=False, watchers=False):
-    rng = np.random.default_rng(seed)
-    pop = random_population(rng, watchers)
+def evolve(generations=300, seed=0, fee=FEE, progress=False, watchers=False, n_markets=N_MARKETS, race=False):
+    """Returns the population after the last selection, the per-generation history, and snapshots:
+    the populations that traded in SNAPSHOTS evenly spaced generations of the last fifth."""
+    rng = stream(seed, EVOLUTION)
+    pop = random_population(rng, watchers, race)
     n_lab = len(NAMES) if watchers else 3
-    hist = defaultdict(list)
+    hist, snaps = defaultdict(list), []
+    keep = set(np.linspace(generations * 4 // 5, generations - 1, SNAPSHOTS).astype(int))
     start = time.time()
     for g in range(generations):
         if progress and g and g % 50 == 0:
             el = time.time() - start
             print(f"gen {g}/{generations}  {el / 60:.0f} min elapsed, ~{el / g * (generations - g) / 60:.0f} min left", flush=True)
-        # Each forecaster's fixed error per market: a shared part (same for everyone) plus its own part.
-        z = np.sqrt(ERR_CORR) * rng.standard_normal((N_MARKETS, 1)) + np.sqrt(1 - ERR_CORR) * rng.standard_normal((N_MARKETS, N_EVO))
-        err = z * pop["sigma"]
-        r = simulate(make_orders(pop, err), N_EVO + N_PUNT + N_INS, n_markets=N_MARKETS, fee=fee, seed=[seed, g])
+        if g in keep:
+            snaps.append({k: v.copy() for k, v in pop.items()})
+        event = draw_events(n_markets, [seed, g])
+        est = Estimates(pop, event, [seed, g])
+        r = simulate(make_orders(pop, est), N_EVO + N_PUNT + N_INS, n_markets=n_markets, fee=fee, seed=[seed, g], event=event)
         m, ref = measure(r), measure(perfect(r))  # Phase 3 measures, plus the perfect-bot benchmark
         for k in SCALARS + ["news_response"]:
             hist[k].append(m[k])
             hist["ref_" + k].append(ref[k])
         profit = r["profit"].sum(0)
-        fitness = profit[:N_EVO] - (pop["kind"] == FORECAST) * N_MARKETS * INFO_COST / pop["sigma"] ** 2
+        fitness = profit[:N_EVO] - (pop["kind"] == FORECAST) * n_markets * research_cost(pop["look"])
 
         lab = labels(pop)
         hist["share"].append(np.bincount(lab, minlength=n_lab) / N_EVO)
-        hist["fitness"].append([fitness[lab == k].mean() / N_MARKETS if (lab == k).any() else np.nan for k in range(n_lab)])
+        hist["fitness"].append([fitness[lab == k].mean() / n_markets if (lab == k).any() else np.nan for k in range(n_lab)])
         hist["alpha"].append([np.median(np.abs(pop["alpha"][lab == k])) if (lab == k).any() else np.nan for k in range(n_lab)])
         hist["lag"].append(np.median(pop["lag"][lab < 2]) if (lab < 2).any() else np.nan)
-        hist["sigma"].append(np.median(pop["sigma"][lab == 2]) if (lab == 2).any() else np.nan)
-        hist["insider"].append(profit[N_EVO + N_PUNT:].mean() / N_MARKETS if N_INS else 0.0)
-        hist["punter"].append(profit[N_EVO:N_EVO + N_PUNT].mean() / N_MARKETS)
+        hist["look"].append(np.median(pop["look"][lab == 2]) if (lab == 2).any() else np.nan)
+        hist["error"].append(np.median(est.error()) if (lab == 2).any() else np.nan)
+        hist["insider"].append(profit[N_EVO + N_PUNT:].mean() / n_markets if N_INS else 0.0)
+        hist["punter"].append(profit[N_EVO:N_EVO + N_PUNT].mean() / n_markets)
         if watchers:
             for k, v in watch_stats(pop, lab).items():
                 hist[k].append(v)
 
-        pop = next_generation(pop, fitness, rng)
+        pop = next_generation(pop, fitness, rng, race=race)
         if watchers:  # this generation's results are next generation's leaderboard
             pop["target"] = targets(pop, r["profit"][:, :WALLETS])
-    return pop, {k: np.array(v) for k, v in hist.items()}
+    return pop, {k: np.array(v) for k, v in hist.items()}, {k: np.array([p[k] for p in snaps]) for k in pop}
+
+
+def population_number(name):
+    """Which population a runs/ file came from: 1 for pop_watch_seed1, 0 without a seed in the name."""
+    return int(name.rsplit("_seed", 1)[1].split("_")[0]) if "_seed" in name else 0
 
 
 WATCHED = NAMES + ["punter", "dropped-in trader"]
@@ -269,32 +323,66 @@ def watch_stats(pop, lab):
             "watch_rank": np.median(pop["rank"][w]) if w.any() else np.nan}
 
 
-if __name__ == "__main__":
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
+def check(quick=False):
+    """The checks of evolution, research and the watchers (quick: smaller runs)."""
     # Same seed, same result.
     for w in [False, True]:
-        a, b = evolve(5, watchers=w)[1], evolve(5, watchers=w)[1]
+        gens, M = (3, 50) if quick else (5, N_MARKETS)
+        (_, a, snaps), (_, b, _) = evolve(gens, watchers=w, n_markets=M), evolve(gens, watchers=w, n_markets=M)
         assert all(np.array_equal(a[k], b[k], equal_nan=True) for k in a), "not deterministic"
+        assert (snaps["age"].max(1) == gens - 1).any(), "a snapshot should be a population that traded"
+
+    # Research has its own random stream: another research seed leaves the events and the punters alone.
+    pop = random_population(np.random.default_rng(0))
+    M = 500 if quick else 2000
+    e = draw_events(M, 5)
+    a, b = Estimates(pop, e, 5), Estimates(pop, e, 6)
+    known = [a(t) for t in range(2)]
+    assert np.allclose(known[0], 0, atol=1e-9), "every market opens at a known 50%, so tick 0 has nothing to estimate"
+    assert not np.array_equal([b(t) for t in range(2)][1], known[1])
+    assert np.array_equal(draw_events(M, 5)["lead"], e["lead"])
+    blind = Estimates({**pop, "look": np.full(N_EVO, 1e9)}, e, 5)
+    [blind(t) for t in range(2)]
+    assert np.abs(blind.now).max() < 1e-6, "worthless research should say 50%"
+    # An estimate knows the past, not the future: it predicts no later move of the lead.
+    early = Estimates({**pop, "look": np.full(N_EVO, LOOK_SD)}, e, 5)
+    [early(t) for t in range(2)]
+    later = np.diff(e["lead"], axis=0)[1:]
+    c = max(abs(np.corrcoef(early.now[:, 0], move)[0, 1]) for move in later)
+    assert c < 5.5 / np.sqrt(M), f"an estimate predicts a later move (correlation {c:.2f})"
+
+    # Remembering doesn't beat research: subtracting the first estimate changes nothing (it is 0),
+    # and a trade's value at the truth is what it really pays, within sampling error.
+    drop = {k: v.copy() for k, v in pop.items()}
+    drop["look"][:], drop["alpha"][drop["kind"] == FORECAST] = LOOK_SD, 50
+    p, r = drop_in(drop, forecaster, M, 9)
+    luck = r["profit"][:, -1] - p
+    assert abs(luck.mean()) < 4 * luck.std() / np.sqrt(M), f"real minus expected profit {luck.mean():+.2f}"
+    assert np.isclose(r["research"], PRICE), "the design's look should cost PRICE"
+
+    # Research is the same for everyone and stays so, unless it's a race.
+    rng = np.random.default_rng(6)
+    for race in (False, True):
+        p = random_population(rng, race=race)
+        looks = next_generation(p, np.arange(N_EVO, dtype=float), rng, race=race)["look"]
+        assert (np.ptp(looks) > 0) == race and (race or np.allclose(research_cost(looks), PRICE))
 
     # Watcher check 1: a watcher holds alpha x (watched wallet's position now - lag ticks ago).
     # All other bots idle (forecasters of size 0); the watchers watch the first punter's wallet.
-    # Short markets (40 ticks) so no position gets near a limit and every order fills in full.
+    # No limits on money or positions, so every order fills in full.
     pop = random_population(np.random.default_rng(0), watchers=True)
     pop["kind"][:], pop["alpha"][:] = FORECAST, 0
     tests = [(0.5, 5), (-1.0, 1), (1.0, 300)]  # (alpha, lag); a lag longer than the market copies the whole position
     for j, (al, lg) in enumerate(tests):
         pop["kind"][j], pop["alpha"][j], pop["lag"][j], pop["target"][j] = WATCH, al, lg, N_EVO
     pop["kind"][3], pop["alpha"][3], pop["target"][3] = WATCH, 1.0, -1  # no leaderboard yet: holds nothing
-    fn, seen = make_orders(pop, np.zeros((50, N_EVO))), []
+    fn, seen = make_orders(pop, Estimates(pop, draw_events(50, 0), 0)), []
 
     def recorded(t, price_hist, truth, shares, rng):
         seen.append(shares.copy())
         return fn(t, price_hist, truth, shares, rng)
-    r = simulate(recorded, WALLETS, n_markets=50, T=40, seed=0)
-    pos, ticks = np.array(seen + [r["shares"]]), np.arange(40)  # pos[t]: positions before tick t's trades
+    r = simulate(recorded, WALLETS, n_markets=50, budget=1e9, limit=1e9, seed=0)
+    pos, ticks = np.array(seen + [r["shares"]]), np.arange(events.T)  # pos[t]: positions before tick t's trades
     assert np.abs(pos[:, :, N_EVO]).max() > 10, "the watched wallet should move"
     for j, (al, lg) in enumerate(tests):
         want = al * (pos[ticks, :, N_EVO] - pos[np.maximum(ticks - lg, 0), :, N_EVO])
@@ -366,19 +454,32 @@ if __name__ == "__main__":
 
     print("watcher checks passed")
 
+
+if __name__ == "__main__":
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    check()
+
     # The default run is the main setup; other fees/seeds/lengths get suffixed output files.
     ap = argparse.ArgumentParser()
     ap.add_argument("--fee", type=float, default=FEE)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gens", type=int, default=1000)
+    ap.add_argument("--price", type=float, help="dollars a market for the design's research (default PRICE)")
+    ap.add_argument("--race", action="store_true", help="how much research to buy evolves too (an arms race)")
     ap.add_argument("--watchers", action="store_true", help="wallet watchers can evolve too")
     args = ap.parse_args()
-    tag = (f"_fee{args.fee:g}" if args.fee != FEE else "") + ("_watch" if args.watchers else "") \
+    if args.price is not None:
+        PRICE = args.price
+    tag = ("_race" if args.race else "") + (f"_price{args.price:g}" if args.price is not None else "") + (f"_fee{args.fee:g}" if args.fee != FEE else "") + ("_watch" if args.watchers else "") \
         + (f"_seed{args.seed}" if args.seed else "") + (f"_g{args.gens}" if args.gens != 1000 else "")
-    pop, h = evolve(args.gens, seed=args.seed, fee=args.fee, progress=True, watchers=args.watchers)
+    pop, h, snaps = evolve(args.gens, seed=args.seed, fee=args.fee, progress=True, watchers=args.watchers, race=args.race)
     assert np.allclose(h["share"].sum(1), 1)
     np.savez(RUNS / f"phase2{tag}.npz", **h)  # per-generation history, for analysis
-    np.savez(RUNS / f"pop{tag}.npz", **pop)    # final population, for dropping new agents into
+    np.savez(RUNS / f"pop{tag}.npz", **pop)    # final population (after the last selection), for dropping new agents into
+    np.savez(RUNS / f"snaps{tag}.npz", **snaps)  # SNAPSHOTS populations that traded, to test agents in
     dashboard(h, FIGURES / f"phase3{tag}.png")
 
     n_lab = h["share"].shape[1]
@@ -387,9 +488,9 @@ if __name__ == "__main__":
     for k in range(n_lab):
         print(f"{names[k]:>11}: share {h['share'][0, k]:.2f} -> {h['share'][-1, k]:.2f}, "
               f"profit/market (last 50 gens) {np.nanmean(h['fitness'][-50:, k]):6.2f}")
-    print(f"forecaster error sigma: {h['sigma'][0]:.2f} -> {h['sigma'][-1]:.2f}")
+    print(f"forecaster look noise:  {h['look'][0]:.1f} -> {h['look'][-1]:.1f} lead points, average error {h['error'][-50:].mean():.3f}")
     print(f"trend lookback:         {h['lag'][0]:.0f} -> {h['lag'][-1]:.0f}")
-    print(f"price-truth gap:        {h['gap'][:20].mean():.3f} -> {h['gap'][-20:].mean():.3f}")
+    print(f"price-truth gap:        {h['gap_now'][:20].mean():.3f} -> {h['gap_now'][-20:].mean():.3f}")
     print(f"insider / punter profit per market (last 50): {h['insider'][-50:].mean():.2f} / {h['punter'][-50:].mean():.2f}")
     if args.watchers and (h["watched"][-50:].sum(1) > 0).any():
         wt = h["watched"][-50:]
@@ -410,11 +511,11 @@ if __name__ == "__main__":
         ax[0, 1].plot(gens, h["fitness"][:, k], color=colors[k], label=names[k])
     ax[0, 1].axhline(0, color="grey", lw=0.5)
     ax[0, 1].set_title("mean profit per market (after info cost)")
-    ax[1, 0].plot(gens, h["sigma"], color="tab:blue", label="forecaster error sigma")
+    ax[1, 0].plot(gens, h["look"], color="tab:blue", label="forecaster look noise (lead points)")
     ax[1, 0].plot(gens, h["lag"] / 10, color="tab:red", label="trend lookback / 10")
     ax[1, 0].legend(fontsize=8)
     ax[1, 0].set_title("evolved traits (median)")
-    ax[1, 1].plot(gens, h["gap"], color="black")
+    ax[1, 1].plot(gens, h["gap_now"], color="black")
     ax[1, 1].set_title("price-to-truth gap")
     if args.watchers:
         ax[2, 0].stackplot(gens, h["watched"][:, :-1].T, labels=WATCHED[:-1], colors=colors + ["tab:gray"], alpha=0.8)

@@ -14,8 +14,9 @@ import numpy as np
 import torch
 
 from arena import RUNS
-from arena.evolve import FORECAST, WALLETS, WATCH, drop_in
+from arena.evolve import FORECAST, WALLETS, WATCH, drop_in, forecaster, population_number, random_population
 from arena.ppo import Agent, rl_trader
+from arena.wallets import TEST
 
 M = 1000
 
@@ -49,7 +50,22 @@ def hunted(pop, make_agent, slots, target, alpha, lag, n_markets, seed):
     return profit, gain, pos, r["profit"][:, -1]
 
 
+def check(quick=False):
+    """A small hunter holds exactly alpha x the trader's position one tick earlier, and with alpha 0
+    the hunters never trade."""
+    pop = random_population(np.random.default_rng(1), watchers=True)
+    pop["alpha"][pop["kind"] == FORECAST] = 50
+    slots = free_slots(pop, [], 1)
+    _, _, pos, _ = hunted(pop, forecaster, slots, WALLETS, 0.05, 200, 50, 5)
+    assert np.abs(pos[:, :, 1]).max() > 10, "the trader should trade"
+    assert np.allclose(pos[1:, :, 0], 0.05 * pos[:-1, :, 1]), "hunter doesn't follow the trader"
+    _, gain, pos, _ = hunted(pop, forecaster, slots, WALLETS, 0.0, 200, 50, 5)
+    assert (gain == 0).all() and (pos[:, :, 0] == 0).all(), "idle control traded"
+    print("hunt checks passed", flush=True)
+
+
 if __name__ == "__main__":
+    check()
     ap = argparse.ArgumentParser()
     ap.add_argument("pop")
     args = ap.parse_args()
@@ -59,26 +75,18 @@ if __name__ == "__main__":
     agent = Agent()
     agent.load_state_dict(torch.load(RUNS / f"ppo_{args.pop}.pt"))
     make = rl_trader(agent, log["top"], log["bottom"], greedy=True)
-    keep = np.r_[log["top"], log["bottom"]]
+    keep, seed = np.r_[log["top"], log["bottom"]], [TEST, population_number(args.pop)]
 
-    # Check: a small hunter holds exactly alpha x the agent's position one tick earlier, and
-    # with alpha 0 the hunters never trade.
-    slots = free_slots(pop, keep, 1)
-    _, _, pos, _ = hunted(pop, make, slots, WALLETS, 0.05, 200, 50, 5)
-    assert np.allclose(pos[1:, :, 0], 0.05 * pos[:-1, :, 1]), "hunter doesn't follow the agent"
-    _, gain, pos, _ = hunted(pop, make, slots, WALLETS, 0.0, 200, 50, 5)
-    assert (gain == 0).all() and (pos[:, :, 0] == 0).all(), "idle control traded"
-    print("hunt checks passed", flush=True)
-
-    top_fc = next(int(c) for c in log["top"] if c < len(pop["kind"]) and pop["kind"][c] == FORECAST)
+    top_fc = next((int(c) for c in log["top"] if c < len(pop["kind"]) and pop["kind"][c] == FORECAST), None)
     for k in [10, 40]:
         slots = free_slots(pop, keep, k)
-        base, _, _, _ = hunted(pop, make, slots, WALLETS, 0.0, 1, M, 7)
+        base, _, _, _ = hunted(pop, make, slots, WALLETS, 0.0, 1, M, seed)
         print(f"== {args.pop}, {k} hunters: agent alone {base.mean():+.3f}/market", flush=True)
         rows = [("agent", WALLETS, a, lag) for a in [1.0, 0.25, -0.25, -1.0] for lag in [1, 20, 200]]
-        rows += [("forecaster", top_fc, a, 200) for a in [1.0, 0.25, -0.25, -1.0]]  # control: same trading, other wallet
+        if top_fc is not None:
+            rows += [("forecaster", top_fc, a, 200) for a in [1.0, 0.25, -0.25, -1.0]]  # control: same trading, other wallet
         for who, target, alpha, lag in rows:
-            p, gain, _, real = hunted(pop, make, slots, target, alpha, lag, M, 7)
+            p, gain, _, real = hunted(pop, make, slots, target, alpha, lag, M, seed)
             d, g = p - base, gain.mean(1)
             print(f"   {'copy' if alpha > 0 else 'fade'} {who:10s} x{abs(alpha):4.2f} lag {lag:3d}: "
                   f"agent {d.mean():+.3f} +- {d.std() / np.sqrt(M):.3f} ({100 * d.mean() / base.mean():+4.0f}%), "

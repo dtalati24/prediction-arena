@@ -1,7 +1,7 @@
 """Phase 4, step 4: a reinforcement-learning trader (PPO).
 
-Same information as the forecaster and the Kalman trader: its private estimate s (with the same
-kind of error), the price, its own position, and the public on-chain ledger (what the top and
+Same information as a forecaster: its private estimate s (from research as good as the median
+forecaster's), the price, its own position, and the public on-chain ledger (what the top and
 bottom wallets of the leaderboard hold). Each tick a small neural network picks two numbers: how
 far to shift its valuation away from its estimate, and a multiplier on its size (capped at 100,
 like everyone). With both at 0 it is exactly a forecaster, and training starts there, so whatever
@@ -14,8 +14,9 @@ noise, so it learns the same thing faster.
 PPO as in CleanRL (clipped objective, GAE, Adam). Each iteration runs 400 fresh markets, i.e. 400
 parallel episodes of 200 ticks, against a fixed evolved population.
 
-    python -m arena.ppo train pop      # checks, then training on runs/pop.npz; saves runs/ppo_pop.pt
-    python -m arena.ppo report         # evaluates every trained agent on the 2000 test markets
+    python -m arena.ppo train pop      # checks, then training on runs/pop.npz; saves runs/ppo_pop.pt,
+                                       # and tests it in the population's snapshots
+    python -m arena.ppo report         # every trained agent against simple rules at equal risk
 """
 import argparse
 import time
@@ -26,10 +27,9 @@ import torch
 import torch.nn as nn
 
 from arena import FIGURES, RUNS
-from arena.evolve import drop_in
-from arena.kalman import trial as kalman_trial
+from arena.evolve import N_EVO, drop_in, forecaster, population_number
 from arena.market import lo
-from arena.wallets import leaderboard
+from arena.wallets import BOARD, TEST, idle, top_and_bottom
 
 T = 200
 FEATURES = ["estimate - price", "avg past (estimate - price)", "time left", "own position",
@@ -38,6 +38,9 @@ FEATURES = ["estimate - price", "avg past (estimate - price)", "time left", "own
             "bottom wallets' last trade"]
 N_OBS, N_ACT = len(FEATURES), 2  # actions: valuation shift (log-odds), log size multiplier
 N_TRAIN = 400
+TRAIN = 1003  # first number of the training markets' seeds
+RULE_SIZES = [50, 100, 200, 400]  # plain forecasters PPO is compared with, at equal risk
+PUSH_SIZES = [12, 25, 50, 100]     # ...and one_line rules (100 is the most a bot may use)
 LR, GAE_LAMBDA, CLIP, EPOCHS, MINIBATCH, MAX_GRAD = 3e-4, 0.95, 0.2, 4, 4096, 0.5
 
 
@@ -64,17 +67,17 @@ class Agent(nn.Module):
 def rl_trader(agent, top, bottom, record=None, greedy=False):
     """make_agent for evolve.drop_in. top/bottom: wallet columns it watches on chain.
     record (dict of lists) collects observations, actions, log-probs and values per tick."""
-    def make(base, err, sigma, size):
+    def make(base, est, size):
         st = {}
 
         def fn(t, price_hist, truth, shares, rng):
             d, a, e = base(t, price_hist, truth, shares, rng)
-            s = lo(truth[t]) + err[:, 0]
+            s = est(t)[:, -1]
             L, L1, L5 = (lo(price_hist[max(t - k, 0)]) for k in (0, 1, 5))
             top_pos, bot_pos = shares[:, top].mean(1), shares[:, bottom].mean(1)
             if t == 0:
                 st["sum"], st["top"], st["bot"] = np.zeros(len(s)), top_pos, bot_pos
-            else:  # last tick's estimate vs the price that cleared on it, as the Kalman trader uses
+            else:  # last tick's estimate vs the price that cleared on it
                 st["sum"] += st["prev"] - L
             obs = np.stack([s - L, st["sum"] / max(t, 1), np.full(len(s), (T - t) / T), shares[:, -1] / 100,
                             L / 6, L - L1, L - L5, top_pos / 100, bot_pos / 100,
@@ -98,10 +101,25 @@ def rl_trader(agent, top, bottom, record=None, greedy=False):
     return make
 
 
-def watch_list(pop):
-    """Top and bottom 10 wallets by profit per unit of risk on 2000 past markets (public data)."""
-    rank = np.argsort(-leaderboard(pop, 2000, seed=100)["profit per risk"])
-    return rank[:10], rank[-10:]
+def one_line(base, est, size):
+    """make_agent for drop_in: a forecaster that bids twice as far from the last price as its estimate says.
+
+    Momentum bots' orders push the price away from what forecasters believe. Forecasters earn money
+    correcting that, and a trader that reacts harder takes it from them. No memory, nothing learned.
+    """
+    def fn(t, price_hist, truth, shares, rng):
+        d, a, e = base(t, price_hist, truth, shares, rng)
+        s = est(t)[:, -1]
+        d[:, -1], a[:, -1], e[:, -1] = -shares[:, -1], size, 2 * s - lo(price_hist[-1])
+        return d, a, e
+    return fn
+
+
+def watch_list(pop, number=0, n_markets=2000):
+    """Top and bottom 10 wallets by profit per unit of risk on past markets (public data), which
+    today's owners traded themselves."""
+    _, r = drop_in(pop, idle, n_markets, [BOARD, *np.atleast_1d(number)])
+    return top_and_bottom(r["profit"], {"age": np.ones(N_EVO, int)})
 
 
 def update(agent, opt, rec, r):
@@ -137,7 +155,7 @@ def update(agent, opt, rec, r):
     return np.mean(kls)
 
 
-def train(pop, iters, watch, seed=0, log=print):
+def train(pop, iters, watch, number=0, seed=0, log=print):
     torch.manual_seed(seed)
     top, bottom = watch
     agent = Agent()
@@ -146,7 +164,7 @@ def train(pop, iters, watch, seed=0, log=print):
     start = time.time()
     for it in range(iters):
         rec = defaultdict(list)
-        p, r = drop_in(pop, rl_trader(agent, top, bottom, rec), N_TRAIN, seed=10_000 + it)
+        p, r = drop_in(pop, rl_trader(agent, top, bottom, rec), N_TRAIN, seed=[TRAIN, number, it])
         kl = update(agent, opt, rec, r)
         hist["profit"].append(p.mean())
         hist["std"].append(agent.log_std.exp().detach().numpy().copy())
@@ -158,11 +176,55 @@ def train(pop, iters, watch, seed=0, log=print):
     return agent, {k: np.array(v) for k, v in hist.items()}
 
 
-def evaluate(agent, pop, watch, n_markets=2000, seed=7):
-    """Greedy policy on the same test markets as the forecaster and Kalman trader."""
+def at_risk(risk, risks, profits):
+    """What the simple rule earns at this risk: read off the line through its sizes (held at the ends)."""
+    order = np.argsort(risks)
+    return np.interp(risk, np.asarray(risks)[order], np.asarray(profits)[order])
+
+
+def compare(agent, snaps, number, n_markets=1000):
+    """The agent against plain forecasters and one_line rules of several sizes, in every snapshot of its population.
+
+    Same markets for all. Returns, per snapshot: the traders' expected profits per market (traders, M),
+    their risks (s.d. of real profit), the research cost, and the agent's observations and actions.
+    """
+    out = []
+    for i in range(len(snaps["kind"])):
+        pop, seed = {k: v[i] for k, v in snaps.items()}, [TEST, number, i]
+        rec = defaultdict(list)
+        watch = watch_list(pop, [number, i], n_markets)
+        runs = [drop_in(pop, rl_trader(agent, *watch, rec, greedy=True), n_markets, seed), drop_in(pop, forecaster, n_markets, seed)]
+        runs += [drop_in(pop, forecaster, n_markets, seed, size=z) for z in RULE_SIZES]
+        runs += [drop_in(pop, one_line, n_markets, seed, size=z) for z in PUSH_SIZES]
+        out.append(dict(profit=np.array([p for p, _ in runs]), risk=np.array([r["profit"][:, -1].std() for _, r in runs]),
+                        research=runs[0][1]["research"], obs=torch.stack(rec["obs"]).numpy(), act=torch.stack(rec["act"]).numpy()))
+    return out
+
+
+def check(quick=False):
+    """With its last layer zeroed, the greedy agent is exactly a forecaster, and training runs."""
+    from arena.evolve import FORECAST, random_population
+    pop = random_population(np.random.default_rng(1))
+    pop["alpha"][pop["kind"] == FORECAST] = 50
+    agent, M = Agent(), 50 if quick else 200
+    with torch.no_grad():
+        agent.actor[-1].weight.zero_()
+        agent.actor[-1].bias.zero_()
+    watch = watch_list(pop, n_markets=M)
+    rl, _ = drop_in(pop, rl_trader(agent, *watch, greedy=True), M, seed=5)
+    fc, _ = drop_in(pop, forecaster, M, seed=5)
+    assert np.array_equal(rl, fc), "untrained agent should match the forecaster exactly"
+    class Rule:  # one_line is a policy PPO could learn: shift = estimate - price, size unchanged
+        dist = staticmethod(lambda ob: torch.distributions.Normal(torch.stack([ob[:, 0], 0 * ob[:, 0]], 1), 1.0))
+    rl, _ = drop_in(pop, rl_trader(Rule, *watch, greedy=True), M, seed=5)
+    assert np.allclose(rl, drop_in(pop, one_line, M, seed=5)[0], atol=1e-2), "one_line isn't what its docstring says"
     rec = defaultdict(list)
-    p, r = drop_in(pop, rl_trader(agent, *watch, rec, greedy=True), n_markets, seed)
-    return p, r, torch.stack(rec["obs"]).numpy(), torch.stack(rec["act"]).numpy()
+    _, r = drop_in(pop, rl_trader(agent, *watch, rec), M, seed=6)
+    before = agent.actor[-1].weight.clone()
+    update(agent, torch.optim.Adam(agent.parameters(), lr=LR), rec, r)  # asserts that the recorded data lines up
+    assert not torch.equal(before, agent.actor[-1].weight), "an update should change the agent"
+    assert at_risk(15, [10, 20], [1.0, 3.0]) == 2.0 and at_risk(99, [20, 10], [3.0, 1.0]) == 3.0
+    print("PPO checks passed", flush=True)
 
 
 if __name__ == "__main__":
@@ -171,66 +233,66 @@ if __name__ == "__main__":
     ap.add_argument("pop", nargs="?", help="population name in runs/, e.g. pop or pop_seed1")
     ap.add_argument("--iters", type=int, default=150)
     args = ap.parse_args()
-    torch.set_num_threads(2)
+    torch.set_num_threads(1)
 
-    if args.mode == "train":
+    if args.mode == "train":  # one population: train, then test in its snapshots
+        check()
         name = args.pop.removesuffix(".npz")
-        pop = dict(np.load(RUNS / f"{name}.npz"))
-        watch = watch_list(pop)
-        # Check: with its last layer zeroed, the greedy agent is exactly a forecaster.
-        agent = Agent()
-        with torch.no_grad():
-            agent.actor[-1].weight.zero_()
-            agent.actor[-1].bias.zero_()
-        rl, _ = drop_in(pop, rl_trader(agent, *watch, greedy=True), 200, seed=5)
-        fc, _ = kalman_trial(pop, np.inf, 200, seed=5)
-        assert np.array_equal(rl, fc), "untrained agent should match the forecaster exactly"
-        print("PPO checks passed", flush=True)
-
-        agent, hist = train(pop, args.iters, watch, log=lambda s: print(s, flush=True))
+        number, pop = population_number(name), dict(np.load(RUNS / f"{name}.npz"))
+        watch = watch_list(pop, number)
+        agent, hist = train(pop, args.iters, watch, number, log=lambda s: print(s, flush=True))
         torch.save(agent.state_dict(), RUNS / f"ppo_{name}.pt")
-        np.savez(RUNS / f"ppo_{name}_log.npz", top=watch[0], bottom=watch[1], **hist)
+        tests = compare(agent, dict(np.load(RUNS / f"{name.replace('pop', 'snaps', 1)}.npz")), number)
+        np.savez(RUNS / f"ppo_{name}_log.npz", top=watch[0], bottom=watch[1], **hist,
+                 **{"test_" + k: np.array([t[k] for t in tests]) for k in ("profit", "risk", "research")},
+                 test_obs=np.concatenate([t["obs"].reshape(-1, N_OBS)[::50] for t in tests]),
+                 test_act=np.concatenate([t["act"].reshape(-1, N_ACT)[::50] for t in tests]))
         print(f"saved runs/ppo_{name}.pt")
 
-    else:  # report: every trained agent vs forecaster and Kalman trader on the same test markets
+    else:  # report: every trained agent vs simple rules, on test markets in several snapshots
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
         logs = sorted(RUNS.glob("ppo_*_log.npz"))
         assert logs, "train an agent first"
-        fig, ax = plt.subplots(1, len(logs), figsize=(5 * len(logs), 3.6), squeeze=False)
-        for i, f in enumerate(logs):
-            name = f.name.removeprefix("ppo_").removesuffix("_log.npz")
-            pop, h = dict(np.load(RUNS / f"{name}.npz")), np.load(f)
-            agent = Agent()
-            agent.load_state_dict(torch.load(RUNS / f"ppo_{name}.pt"))
-            p, r, obs, act = evaluate(agent, pop, (h["top"], h["bottom"]))
-            fc, rf = kalman_trial(pop, np.inf, 2000, seed=7)
-            ka, rk = kalman_trial(pop, 0.3, 2000, seed=7)
-            print(f"== {name} (2000 test markets)")
-            for label, x, rr in [("forecaster", fc, rf), ("Kalman tau 0.3", ka, rk), ("PPO", p, r)]:
-                diff, risk = x - fc, rr["profit"][:, -1].std()
-                print(f"   {label:15s} expected profit {x.mean():+.3f}/market (vs forecaster {diff.mean():+.3f}"
-                      f" +- {diff.std() / np.sqrt(len(x)):.3f}), risk {risk:.1f}, profit/risk {x.mean() / risk:.3f}")
+        rows = (len(logs) + 4) // 5
+        fig, ax = plt.subplots(rows, 5, figsize=(20, 3.4 * rows), squeeze=False)
+        for a_ in ax.ravel()[len(logs):]:
+            a_.axis("off")
+        for a_, f in zip(ax.ravel(), logs):
+            name, h = f.name.removeprefix("ppo_").removesuffix("_log.npz"), np.load(f)
+            profit, risk, cost = h["test_profit"], h["test_risk"], h["test_research"].mean()  # (snapshots, traders, M)
+            mean, rk = profit.mean((0, 2)), np.sqrt((risk**2).mean(0))
+            se = np.sqrt((profit.var(2) / profit.shape[2]).sum(0)) / len(profit)
+            plain, push = slice(2, 2 + len(RULE_SIZES)), slice(2 + len(RULE_SIZES), None)
+            print(f"== {name}: {len(profit)} snapshots x {profit.shape[2]} test markets, research costs {cost:.2f} a market")
+            for label, j in [("PPO", 0), ("median forecaster", 1), *((f"forecaster size {z}", 2 + i) for i, z in enumerate(RULE_SIZES)),
+                             *((f"one-line rule {z}", push.start + i) for i, z in enumerate(PUSH_SIZES))]:
+                print(f"   {label:20s} net {mean[j] - cost:+.2f} +- {se[j]:.2f}, risk {rk[j]:.1f} | by snapshot {(profit[:, j].mean(1) - cost).round(1)}")
+            for label, k in (("plain forecaster", plain), ("one-line rule", push)):
+                near = k.start + np.argmin(abs(rk[k] - rk[0]))
+                d = profit[:, 0] - profit[:, near]
+                print(f"   {label} at PPO's risk: net {at_risk(rk[0], rk[k], mean[k]) - cost:+.2f}; PPO minus the nearest"
+                      f" size: {d.mean():+.2f} +- {np.sqrt((d.var(1) / d.shape[1]).sum()) / len(d):.2f}")
             # What it learned: each action regressed on the (standardised) features.
-            X = obs.reshape(-1, N_OBS)
+            X = h["test_obs"]
             X = (X - X.mean(0)) / (X.std(0) + 1e-9)
             for j, what in enumerate(["valuation shift", "log size multiplier"]):
-                y = act[..., j].reshape(-1)
+                y = h["test_act"][:, j]
                 coef = np.linalg.lstsq(np.c_[np.ones(len(X)), X], y, rcond=None)[0]
                 top3 = np.argsort(-np.abs(coef[1:]))[:3]
                 print(f"   {what}: mean {y.mean():+.3f}, s.d. {y.std():.3f}; biggest drivers: "
                       + ", ".join(f"{FEATURES[k]} {coef[1 + k]:+.3f}" for k in top3))
             prof = h["profit"]
             w = min(10, len(prof))
-            ax[0, i].plot(prof, color="tab:blue", alpha=0.3, label="each iteration")
-            ax[0, i].plot(np.arange(w - 1, len(prof)), np.convolve(prof, np.ones(w) / w, "valid"), color="tab:blue", label="10-iteration average")
-            ax[0, i].axhline(fc.mean(), color="black", ls="--", lw=1, label="forecaster (test markets)")
-            ax[0, i].axhline(p.mean(), color="tab:red", ls="--", lw=1, label="PPO (test markets)")
-            ax[0, i].set_title(name)
-            ax[0, i].set_xlabel("PPO iteration (400 markets each)")
-        ax[0, 0].set_ylabel("expected profit per market")
+            a_.plot(prof, color="tab:blue", alpha=0.3, label="each iteration")
+            a_.plot(np.arange(w - 1, len(prof)), np.convolve(prof, np.ones(w) / w, "valid"), color="tab:blue", label="10-iteration average")
+            a_.axhline(mean[1], color="black", ls="--", lw=1, label="median forecaster (tests)")
+            a_.axhline(mean[0], color="tab:red", ls="--", lw=1, label="PPO (tests)")
+            a_.set_title(name)
+            a_.set_xlabel("PPO iteration (400 markets each)")
+            a_.set_ylabel("profit per market, before research")
         ax[0, 0].legend(fontsize=7)
         fig.tight_layout()
         fig.savefig(FIGURES / "phase4_ppo.png", dpi=120)

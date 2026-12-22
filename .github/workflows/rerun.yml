@@ -1,0 +1,32 @@
+name: rerun
+on:
+  push:
+    branches: [rerun-2026-12]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [pop, pop_watch, fee]
+        seed: [0, 1, 2, 3, 4]
+        include:
+          - {kind: smoke, seed: 99}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -q torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -q numpy==2.5.5 scipy==1.18.1 matplotlib==3.11.2 numba==0.68.1
+      - run: nproc && python -m arena.check
+      - run: bash .github/rerun.sh ${{ matrix.seed }} ${{ matrix.kind }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.kind }}-${{ matrix.seed }}
+          path: |
+            runs/
+            logs/

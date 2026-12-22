@@ -26,7 +26,9 @@ def measure(r):
     T = len(p) - 1
     inner = slice(1, T)  # skip tick 0 (everything is 0.5) and the end (truth is exactly 0 or 1)
     lp, lv = lo(p[inner]), lo(v[inner])
-    out = {"gap": np.abs(p - v).mean()}
+    # Two gaps. gap_now: the price against the truth when it was set (0 for perfect bots). gap: against
+    # the truth a tick later, so it includes one move nobody could have known.
+    out = {"gap": np.abs(p - v).mean(), "gap_now": np.abs(p[1:] - v[:-1]).mean()}
 
     # Calibration: when the price says x, is the true probability x? Weighted over 10 price bins.
     bins = np.minimum((p[inner] * 10).astype(int), 9).ravel()
@@ -62,7 +64,7 @@ def perfect(r):
     return {**r, "prices": np.vstack([r["prices"][:1], r["truth"][:-1]])}
 
 
-SCALARS = ["gap", "calibration", "extremity_slope", "longshot_overpricing", "news_1tick",
+SCALARS = ["gap", "gap_now", "calibration", "extremity_slope", "longshot_overpricing", "news_1tick",
            "kurtosis", "return_autocorr", "vol_clustering"]
 
 
@@ -108,20 +110,20 @@ def dashboard(h, path):
     ax[7].plot(gens[w - 1:], smooth(h["longshot_overpricing"]), color="tab:blue")
     ax[7].axhline(0, color="black", ls="--", lw=1)
     ax[7].set_title("longshot overpricing: price - truth when price < 10%", fontsize=9)
-    ax[8].plot(gens, h["gap"], color="black", lw=0.8)
-    ax[8].set_title("price-to-truth gap", fontsize=9)
+    ax[8].plot(gens, h["gap_now"], color="black", lw=0.8)
+    ax[8].set_title("price-to-truth gap (0 = perfect)", fontsize=9)
     for a in ax[[3, 4, 5, 7, 8]]:
         a.set_xlabel("generation")
     fig.tight_layout()
     fig.savefig(path, dpi=110)
 
 
-if __name__ == "__main__":
+def check(quick=False):
     from arena.market import simulate
 
     # Real markets from the simulator (punters only); we then swap in prices whose answer we know.
     r = simulate(lambda t, ph, v, sh, rng: (5 * rng.standard_normal(sh.shape), np.zeros(sh.shape), np.zeros(sh.shape)),
-                 50, n_markets=2000, seed=3)
+                 50, n_markets=500 if quick else 2000, seed=3)
     good = perfect(r)
     timid = {**good, "prices": expit(0.5 * lo(good["prices"]))}  # log-odds squashed toward 50%
     slow = good["prices"].copy()                                 # moves halfway to the truth each tick
@@ -135,8 +137,15 @@ if __name__ == "__main__":
               + f", news response k=1/5/20 {m['news_response'][[0, 4, 19]].round(2)}")
 
     g, ti, sl = res["perfect"], res["timid"], res["slow"]
+    assert g["gap_now"] < 1e-9 < sl["gap_now"] < g["gap"] < sl["gap"], "perfect bots should price the truth of the moment"
     assert g["calibration"] < 0.01 and abs(g["extremity_slope"] - 1) < 0.05
-    assert abs(g["news_response"][0] - 1) < 0.15 and abs(g["news_response"][-1] - 1) < 0.15
+    assert abs(g["news_response"][0] - 1) < 0.01
+    # 20 ticks on it is ~1.12 even for perfect bots: log-odds grow as time runs out (8 x 20k markets: 1.114-1.129).
+    assert 1 < g["news_response"][-1] < 1.3
     assert ti["extremity_slope"] > 1.8 and ti["longshot_overpricing"] > 0.02 and ti["calibration"] > 0.05
     assert 0.35 < sl["news_response"][0] < 0.65 and sl["news_response"][-1] > 0.9
     print("Phase 3 measure checks passed")
+
+
+if __name__ == "__main__":
+    check()

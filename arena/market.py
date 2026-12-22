@@ -1,47 +1,115 @@
 """Phase 1: the market.
 
-Each market is a binary event. A hidden "score lead" does a random walk (plus rare news jumps);
-the event happens if the lead is positive at the end. An LMSR market maker trades with the bots.
-All markets run side by side as numpy arrays.
+Each market is a binary event (arena.events): a hidden "score lead" does a random walk with rare
+news jumps, and the event happens if the lead is positive at the end. An LMSR market maker trades
+with the bots. All markets run side by side as numpy arrays.
 
 Run `python -m arena.market` for the Phase 1 check and chart.
 """
+from math import exp
+
 import numpy as np
-from scipy.special import expit, logit, ndtr
+from numba import njit
+from scipy.special import expit
+
+from arena import events
+from arena.events import T, lo, stream
 
 GRID = 40 / 2**30  # clearing-price precision in log-odds (30 halvings of [-20, 20])
+PUNTERS, RESEARCH, EVOLUTION, LOCK = range(101, 105)  # random streams (events and ecology have their own)
 
 
-def lo(p):
-    """Log-odds, clipped so prices/truth at 0 or 1 stay finite."""
-    return np.clip(logit(p), -6, 6)
+def draw_events(n_markets, seed):
+    """This market's events: every one starts at 50%, and everyone knows it."""
+    return events.draw(n_markets, seed, start_sd=0.0)
 
 
-def simulate(order_fn, n_bots, n_markets=100, T=200, b=50.0, sigma=1.0,
-             news_prob=0.02, news_size=5.0, budget=100.0, limit=100.0, fee=0.0, seed=0):
-    """Run n_markets markets for T ticks.
+@njit(cache=True)
+def _order(L, d, a, e, shares, cash, limit, fee):
+    """A bot's order if the batch clears at log-odds L, within its limits, and whether it is inside them.
+
+    Full collateral, as on real prediction markets: a long must be paid for in cash, and a short (YES
+    sold) must keep $1 per share in cash, so no bot can lose more than its budget. Everyone trades at
+    the clearing price, so that's what buyers pay and sellers receive (plus or minus the fee).
+    """
+    p = 1 / (1 + exp(-L))
+    f = min(fee, p, 1 - p)  # the fee actually charged (simulate)
+    hi = min(limit, shares + cash / (p + f))
+    lo_ = max(-limit, -(cash + shares * (p - f)) / (1 - p + f))
+    # If a bot is ever short of collateral (rounding), it may be forced to close its position,
+    # never pushed into a bigger opposite one.
+    hi, lo_ = max(hi, min(shares, 0.0)), min(lo_, max(shares, 0.0))
+    target = shares + d + a * (e - L)
+    return min(max(target, lo_), hi) - shares, lo_ < target < hi
+
+
+@njit(cache=True)
+def clear(x, d, a, e, shares, cash, b, limit, fee):
+    """Each market's clearing log-odds (M,) and every bot's order at it (M, N).
+
+    LMSR log-odds after the trade is (x + net order) / b, and orders are judged at that same price.
+    Net order falls as L rises, so solve b*L = x + net order(L). The answer is the middle of the step,
+    on a grid of 2^30 steps over [-20, 20], that holds the root: exactly what 30 rounds of bisection
+    give. (At 2^20 the clearing price and the LMSR's price afterwards differed by ~0.001 log-odds, worth
+    ~0.03 per market to a forecaster.) Guesses only pick which grid point to test, so they change the
+    speed, never the answer. Each guess is a Newton step (slope = b + total size of the bots not at a
+    limit), or, if that lands outside the bracket or the last step didn't halve it, false position with
+    the Illinois fix (Newton alone stalled when many bots hit their limits). After 12 tries, plain
+    bisection takes over.
+
+    If a crowd's market orders would push past +-20 the search stops there. That's a price within 3e-9
+    of 0 or 1, so nothing is lost (there's a check).
+    """
+    M, N = d.shape
+    out, orders = np.empty(M), np.empty((M, N))
+    for m in range(M):
+        k_lo, k_hi, f_lo, f_hi = 0, 2**30, np.nan, np.nan  # f: net - b*L at the bracket ends, once tested
+        last, halved, L, i = 0, True, x[m] / b, 0          # last: which end moved, +1 low, -1 high
+        while k_hi - k_lo > 1:
+            L_lo, L_hi, width = -20 + k_lo * GRID, -20 + k_hi * GRID, k_hi - k_lo
+            if i >= 12:
+                k = (k_lo + k_hi) // 2
+            else:
+                if not (np.isnan(f_lo + f_hi) or (L_lo < L < L_hi and halved)):
+                    L = L_lo + f_lo * (L_hi - L_lo) / (f_lo - f_hi)
+                k = int(np.floor((min(max(L, -21.0), 21.0) + 20) / GRID))
+            k = min(max(k, k_lo + 1), k_hi - 1)
+            Lk, net, slope = -20 + k * GRID, x[m], b
+            for j in range(N):
+                o, free = _order(Lk, d[m, j], a[m, j], e[m, j], shares[m, j], cash[m, j], limit, fee)
+                net += o
+                slope += a[m, j] * free
+            f = net - b * Lk
+            # Illinois: if the same end moves twice in a row, halve the other end's value.
+            if f > 0:
+                f_hi = f_hi / 2 if last == 1 else f_hi
+                k_lo, f_lo, last = k, f, 1
+            else:
+                f_lo = f_lo / 2 if last == -1 else f_lo
+                k_hi, f_hi, last = k, f, -1
+            halved = 2 * (k_hi - k_lo) <= width
+            L = Lk + f / slope
+            i += 1
+        out[m] = L = -20 + (k_lo + 0.5) * GRID
+        for j in range(N):
+            orders[m, j] = _order(L, d[m, j], a[m, j], e[m, j], shares[m, j], cash[m, j], limit, fee)[0]
+    return out, orders
+
+
+def simulate(order_fn, n_bots, n_markets=100, b=50.0, budget=100.0, limit=100.0, fee=0.0, seed=0, event=None):
+    """Run n_markets markets for T ticks, on the events of this seed (or those given).
 
     order_fn(t, price_hist, truth, shares, rng) returns (d, a, e), each (n_markets, n_bots).
     A bot's order in YES shares (+ buy, - sell) is d + a * (e - L), where L is the clearing
     log-odds of this tick's batch auction: d is a plain market order, and a > 0 makes the bot
     price-sensitive (like a limit order) around its valuation e in log-odds.
-    price_hist is (t+1, n_markets); truth is the whole (T+1, n_markets) true-probability path,
-    so honest bots should only read truth[:t+1].
+    price_hist is (t+1, n_markets); truth is the whole (T+1, n_markets) true-probability path. Bots
+    get noisy estimates instead (arena.evolve); only test oracles and insiders read it.
     """
-    rng = np.random.default_rng(seed)
+    rng = stream(seed, PUNTERS)
     M, N = n_markets, n_bots
-
-    # The true-probability path comes first: trading never moves it, and insiders peek ahead.
-    # The lead does a random walk with news jumps; truth = chance it stays positive with the time left.
-    var = sigma**2 + news_prob * news_size**2  # per-tick variance of the lead, news folded in
-    steps = sigma * rng.standard_normal((T, M))
-    news = rng.random((T, M)) < news_prob  # news[t] moves the lead between tick t and t+1
-    steps += news * news_size * rng.standard_normal((T, M))
-    lead = np.vstack([np.zeros(M), steps.cumsum(0)])
-    left = np.arange(T, 0, -1)[:, None]
-    # TODO(order book): this normal approximation ignores the jumps' fat tails, so it is up to 4.3
-    # points off in the last ticks. The exact formula is under "Known issues" in the README.
-    truth = np.vstack([ndtr(lead[:-1] / np.sqrt(var * left)), lead[-1] > 0])
+    e = draw_events(M, seed) if event is None else event
+    truth, news = e["truth"], e["news"]  # trading never moves the truth
 
     x = np.zeros(M)  # net YES shares the LMSR has sold; its price is expit(x / b)
     cash = np.full((M, N), budget)
@@ -54,66 +122,7 @@ def simulate(order_fn, n_bots, n_markets=100, T=200, b=50.0, sigma=1.0,
     for t in range(T):
         d, a, e = order_fn(t, prices[:t + 1], truth, shares, rng)
 
-        def orders(L):
-            """Each bot's order if the batch clears at log-odds L, within its limits.
-
-            Full collateral, as on real prediction markets: a long must be paid for in cash, and a
-            short (YES sold) must keep $1 per share in cash, so no bot can lose more than its budget.
-            Everyone trades at the clearing price, so that's what buyers pay and sellers receive
-            (plus or minus the fee).
-            """
-            pc = expit(L)[:, None]
-            buy, sell = pc + fee, pc - fee
-            hi = np.minimum(limit, shares + cash / buy)
-            lo_ = np.maximum(-limit, -(cash + shares * sell) / (1 - sell))
-            # If a bot is ever short of collateral (rounding), it may be forced to close its
-            # position, never pushed into a bigger opposite one.
-            hi, lo_ = np.maximum(hi, np.minimum(shares, 0)), np.minimum(lo_, np.maximum(shares, 0))
-            target = shares + d + a * (e - L[:, None])
-            return np.clip(target, lo_, hi) - shares, (target > lo_) & (target < hi)
-
-        # Clearing price: LMSR log-odds after the trade is (x + net order) / b, and orders are
-        # judged at that same price. Net order falls as L rises, so solve b*L = x + net order(L).
-        # The answer is the middle of the step, on a grid of 2^30 steps over [-20, 20], that holds
-        # the root: exactly what 30 rounds of bisection give. (At 2^20 the clearing price and the
-        # LMSR's price afterwards differed by ~0.001 log-odds, worth ~0.03 per market to a
-        # forecaster.) Guesses only pick which grid point to
-        # test, so they change the speed, never the answer. Each guess is a Newton step (slope =
-        # b + total size of the bots not at a limit), or, if that lands outside the bracket or the
-        # last step didn't halve it, false position with the Illinois fix (Newton alone stalled
-        # when many bots hit their limits).
-        # ~5-7 evaluations instead of 31; after 12 tries, plain bisection takes over as a fallback.
-        k_lo, k_hi = np.zeros(M, np.int64), np.full(M, 2**30)
-        f_lo, f_hi = np.full(M, np.nan), np.full(M, np.nan)  # net - b*L at the bracket ends, once tested
-        last = np.zeros(M)                                   # which end moved last: +1 low, -1 high
-        width, halved = k_hi - k_lo, np.ones(M, bool)        # did the last step halve the bracket?
-        L = x / b
-        for i in range(50):
-            open_ = k_hi - k_lo > 1
-            if not open_.any():
-                break
-            L_lo, L_hi = -20 + k_lo * GRID, -20 + k_hi * GRID
-            newton_ok = np.isnan(f_lo + f_hi) | ((L > L_lo) & (L < L_hi) & halved)
-            L = np.where(newton_ok, L, L_lo + f_lo * (L_hi - L_lo) / (f_lo - f_hi))
-            k = np.floor((np.clip(L, -21, 21) + 20) / GRID).astype(np.int64) if i < 12 else (k_lo + k_hi) // 2
-            k = np.clip(k, k_lo + 1, k_hi - 1)
-            Lk = -20 + k * GRID
-            o, free = orders(Lk)
-            net = x + o.sum(1)
-            up = net > b * Lk
-            f = net - b * Lk
-            # Illinois: if the same end moves twice in a row, halve the other end's value.
-            f_hi = np.where(open_ & up & (last == 1), f_hi / 2, f_hi)
-            f_lo = np.where(open_ & ~up & (last == -1), f_lo / 2, f_lo)
-            k_lo, f_lo = np.where(open_ & up, k, k_lo), np.where(open_ & up, f, f_lo)
-            k_hi, f_hi = np.where(open_ & ~up, k, k_hi), np.where(open_ & ~up, f, f_hi)
-            last = np.where(open_, np.where(up, 1, -1), last)
-            halved = 2 * (k_hi - k_lo) <= width
-            width = k_hi - k_lo
-            L = Lk + f / (b + (a * free).sum(1))
-        assert (k_hi - k_lo == 1).all()
-        L = ((-20 + k_lo * GRID) + (-20 + k_hi * GRID)) / 2
-        d = orders(L)[0]
+        L, d = clear(x, d, a, e, shares, cash, b, limit, fee)
 
         # Uniform-price batch auction (as in frequent batch auctions): every order in the batch
         # trades at the one clearing price, the price its limit was judged at. The LMSR takes the
@@ -138,11 +147,8 @@ def simulate(order_fn, n_bots, n_markets=100, T=200, b=50.0, sigma=1.0,
                 profit=cash - budget, mm_pnl=mm_cash - x * outcome)
 
 
-if __name__ == "__main__":
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
+def check(quick=False):
+    """The market's checks (quick: fewer markets). Returns the runs for the chart."""
     N, b = 51, 50.0  # bot 0 is the oracle, bots 1..50 are punters
 
     def orders(oracle):
@@ -160,12 +166,6 @@ if __name__ == "__main__":
     err = np.abs(r["prices"] - r["truth"]).mean()
     err0 = np.abs(r0["prices"] - r0["truth"]).mean()
 
-    # Is the true probability honest? Bin it mid-market and compare with how often the event happened.
-    c = simulate(lambda t, ph, tp, sh, rng: (np.zeros(sh.shape),) * 3, 1, n_markets=20000, seed=1)
-    mid, out = c["truth"][100], c["outcome"]
-    bins = np.minimum((mid * 10).astype(int), 9)
-    calib = max(abs(out[bins == k].mean() - mid[bins == k].mean()) for k in range(10))
-
     # Collateral: no bot may lose more than its budget, however recklessly it trades and whatever
     # the fee. 20 bots jump to random positions of up to +-100 shares each tick, 10 place random
     # limit orders, the rest are large punters.
@@ -175,7 +175,7 @@ if __name__ == "__main__":
         d[:, :20] = rng.uniform(-100, 100, (M, 20)) - shares[:, :20]
         a[:, 20:30], e[:, 20:30] = rng.uniform(0, 300, (M, 10)), rng.normal(0, 3, (M, 10))
         return d, a, e
-    worst = min(simulate(flippers, 50, n_markets=400, fee=fee, seed=s)["profit"].min()
+    worst = min(simulate(flippers, 50, n_markets=100 if quick else 400, fee=fee, seed=s)["profit"].min()
                 for fee in [0, 0.01, 0.05] for s in range(2))
 
     print(f"worst loss, reckless bots: {worst:7.2f}   (budget 100)")
@@ -183,7 +183,6 @@ if __name__ == "__main__":
     print(f"punter profit / market:   {r['profit'][:, 1:].mean():7.2f}")
     print(f"LMSR pnl / market:        {r['mm_pnl'].mean():7.2f}   (worst {r['mm_pnl'].min():.2f}, cap {-b * np.log(2):.2f})")
     print(f"price vs truth gap:       {err:.3f} with oracle, {err0:.3f} punters only")
-    print(f"truth calibration error:  {calib:.3f} (worst of 10 bins, 20k markets)")
 
     # Tolerance 0.01: the clearing price is exact to ~2e-8 log-odds; rounding could leave a bot a
     # tiny fraction of a cent past its budget, never more.
@@ -192,9 +191,69 @@ if __name__ == "__main__":
     assert r["mm_pnl"].min() >= -b * np.log(2) - 1e-9, "LMSR lost more than its cap"
     assert r["profit"][:, 0].mean() > 0 > r["profit"][:, 1:].mean(), "oracle should win, punters lose"
     assert err < err0, "oracle should pull the price toward the truth"
-    assert set(np.unique(r["truth"][-1])) <= {0.0, 1.0} and calib < 0.04
-    print("Phase 1 checks passed")
 
+    # The compiled price search against the definition: the root of x + net order(L) = b*L by plain
+    # bisection, orders written out independently. Random books, some against their limits.
+    rng = np.random.default_rng(3)
+    M, n = 200, 30
+    x, sh = rng.normal(0, 200, M), rng.uniform(-100, 100, (M, n))
+    d, a, e = rng.normal(0, 150, (M, n)), rng.choice([0.0, 5.0, 90.0], (M, n)), rng.normal(0, 2, (M, n))
+    money = np.where(sh < 0, -sh, 0) + rng.uniform(0, 100, (M, n))
+    for fee in (0.0, 0.05):
+        def order(L):
+            p = expit(L)[:, None]
+            f = np.minimum(fee, np.minimum(p, 1 - p))
+            most = np.minimum(100, sh + money / (p + f))                       # what its cash can hold long
+            least = np.maximum(-100, -(money + sh * (p - f)) / (1 - p + f))    # ...and short
+            most, least = np.maximum(most, np.minimum(sh, 0)), np.minimum(least, np.maximum(sh, 0))
+            return np.clip(sh + d + a * (e - L[:, None]), least, most) - sh
+        low, high = np.full(M, -20.0), np.full(M, 20.0)
+        for _ in range(60):
+            mid = (low + high) / 2
+            above = x + order(mid).sum(1) > b * mid
+            low, high = np.where(above, mid, low), np.where(above, high, mid)
+        L, got = clear(x, d, a, e, sh, money, b, 100.0, fee)
+        assert np.abs(L - low).max() < 2 * GRID and np.abs(got - order(L)).max() < 1e-9, "wrong clearing price"
+
+    # A crowd that buys past the end of the price search still trades at a price of (almost) 1.
+    def stampede(t, price_hist, truth, shares, rng):
+        return 100 - shares, np.zeros(shares.shape), np.zeros(shares.shape)
+    s = simulate(stampede, 20, n_markets=3, b=b)
+    assert (s["shares"] > 99).all() and (1 - s["fills"][0] < 3e-9).all(), "a stampede should clear at 1"
+    assert np.allclose(s["profit"].sum(1) + s["mm_pnl"], 0)
+
+    # A holder can always get out: with a price below the fee, the sale is still worth nothing or more.
+    def dump(t, price_hist, truth, shares, rng):
+        d = np.zeros(shares.shape)
+        d[:, 0] = 20 - shares[:, 0] if t < 5 else -shares[:, 0]     # buys 20, sells them at tick 5
+        d[:, 1:] = 0 if t < 4 else -100 - shares[:, 1:]             # the rest crash the price before that
+        return d, np.zeros(shares.shape), np.zeros(shares.shape)
+    s = simulate(dump, 10, n_markets=3, b=b, fee=0.05)
+    assert (s["fills"][5] < 0.05).all() and np.allclose(s["shares"][:, 0], 0), "couldn't sell below the fee"
+
+    # The events come from their own random stream: the punters' numbers don't predict them.
+    e = draw_events(2000, 7)
+    assert np.allclose(e["truth"][0], 0.5) and np.array_equal(e["truth"], simulate(orders(False), 2, n_markets=2000, seed=7)["truth"])
+    drawn = []
+
+    def listen(t, price_hist, truth, shares, rng):
+        if t == 0:
+            drawn.append(rng.standard_normal((201, 2000)))
+        return (np.zeros(shares.shape),) * 3
+    simulate(listen, 1, n_markets=2000, seed=7)
+    first = np.diff(e["lead"], axis=0)[0]
+    c = max(abs(np.corrcoef(row, first)[0, 1]) for row in drawn[0])
+    assert c < 0.3, f"the punters' random numbers predict the event (correlation {c:.2f})"
+    print("market checks passed")
+    return r, r0
+
+
+if __name__ == "__main__":
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    r, r0 = check()
     fig, axes = plt.subplots(3, 1, figsize=(9, 7), sharex=True)
     for ax, m in zip(axes, range(3)):
         ax.plot(r["truth"][:, m], label="true probability", color="black")

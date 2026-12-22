@@ -9,19 +9,36 @@ Timing: news[t] lands between tick t and tick t + 1, so nobody may be shown it b
 
     python -m arena.events    # the checks (docs/order-book-design.md, stage 1)
 """
+from math import erfc, sqrt
+
 import numpy as np
-from scipy.special import expit, logit, ndtr
+from numba import njit
+from scipy.special import expit, logit
 from scipy.stats import binom
 
 T = 200
 NEWS_PROB, NEWS_SIZE = 0.02, 5.0
 START_SD = np.sqrt(300)  # spread of starting leads: one whole market's typical movement
 OPEN_SD = 3.07           # the public look at the start, lead points: puts its price 0.3 of log-odds off
+ERR_CORR = 0.5           # share of a look's noise variance common to everyone in a market (same data)
 STREAM = 1_000_003       # the events' own random stream, whatever seed the caller uses for the bots
 
 # JUMP_ODDS[n, k]: chance of k news jumps in n ticks. More than MAX_JUMPS has chance below 1e-14.
 MAX_JUMPS = int(binom.isf(1e-14, T, NEWS_PROB)) + 1
 JUMP_ODDS = binom.pmf(np.arange(MAX_JUMPS + 1), np.arange(T + 1)[:, None], NEWS_PROB)
+
+
+def stream(seed, k):
+    """Random stream k of a seed. Every use of random numbers has its own k, so none is reused.
+
+    (A bare seed isn't enough: numpy gives [5, 0] the same numbers as 5.)
+    """
+    return np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(k,)))
+
+
+def lo(p):
+    """Log-odds, clipped so prices/truth at 0 or 1 stay finite."""
+    return np.clip(logit(p), -6, 6)
 
 
 def chance(lead, P, left):
@@ -31,10 +48,21 @@ def chance(lead, P, left):
     With k jumps to come the rest of the walk is normal, variance left + NEWS_SIZE^2 k, so average
     over k. (arena.market lumps the jumps into one normal, up to 4.3 points wrong near the end.)
     """
-    k = np.arange(min(left, MAX_JUMPS) + 1)
-    sd = np.sqrt(np.asarray(P)[..., None] + left + NEWS_SIZE**2 * k)
-    p = ndtr(np.asarray(lead)[..., None] / sd) @ JUMP_ODDS[left, k]
-    return np.minimum(p, 1.0)  # the sum can round to a hair above 1
+    lead, P = np.broadcast_arrays(np.asarray(lead, float), np.asarray(P, float))
+    odds = JUMP_ODDS[left, :min(left, MAX_JUMPS) + 1]
+    odds = odds[:np.flatnonzero(odds > 1e-14)[-1] + 1]  # drop jump counts too rare to matter
+    return _chance(lead.flatten(), P.flatten(), float(left), odds).reshape(lead.shape)
+
+
+@njit(cache=True)
+def _chance(lead, P, left, odds):
+    out = np.empty(len(lead))
+    for i in range(len(lead)):
+        p = 0.0
+        for k in range(len(odds)):
+            p += odds[k] * 0.5 * erfc(-lead[i] / sqrt(2 * (P[i] + left + NEWS_SIZE**2 * k)))
+        out[i] = min(p, 1.0)  # the sum can round to a hair above 1
+    return out
 
 
 def probability(lead, left):
@@ -42,26 +70,50 @@ def probability(lead, left):
     return chance(lead, 0.0, left)
 
 
-def draw(M, seed):
+def draw(M, seed, start_sd=START_SD):
     """M events: lead and truth (T+1, M), news (T, M), outcome and opening reference price (M,).
 
     seen and open_var (M,): the public's belief about the starting lead (mean and variance).
+    start_sd: spread of the starting leads; 0 starts every event at 50%, and everyone knows it.
     """
-    rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(STREAM,)))
-    start = START_SD * rng.standard_normal(M)
+    rng = stream(seed, STREAM)
+    start = start_sd * rng.standard_normal(M)
     steps = rng.standard_normal((T, M))
     news = rng.random((T, M)) < NEWS_PROB
     steps += news * NEWS_SIZE * rng.standard_normal((T, M))
     lead = start + np.vstack([np.zeros(M), steps.cumsum(0)])
     outcome = lead[-1] > 0
     truth = np.vstack([probability(lead[t], T - t) for t in range(T)] + [outcome])
-    shrink = START_SD**2 / (START_SD**2 + OPEN_SD**2)
-    seen, open_var = shrink * (start + OPEN_SD * rng.standard_normal(M)), np.full(M, START_SD**2 * (1 - shrink))
+    shrink = start_sd**2 / (start_sd**2 + OPEN_SD**2)
+    seen, open_var = shrink * (start + OPEN_SD * rng.standard_normal(M)), np.full(M, start_sd**2 * (1 - shrink))
     return dict(lead=lead, truth=truth, news=news, outcome=outcome, opening=chance(seen, open_var, T),
                 seen=seen, open_var=open_var)
 
 
-if __name__ == "__main__":
+def estimates(e, sd, rng, sign=1, delay=0):
+    """Each researcher's best guess, in log-odds, tick by tick: (M, len(sd)) per tick.
+
+    A tick's look sees the lead `delay` ticks earlier, plus noise with s.d. sd in lead points (half of
+    its variance shared in the market). Given the public news times the lead is linear and normal, so
+    this Kalman filter is exact and nothing in a researcher's own past can improve on it. sd nan: no
+    research.
+    """
+    M, n = e["lead"].shape[1], len(sd)
+    m, P = np.repeat(sign * e["seen"][:, None], n, 1), np.repeat(e["open_var"][:, None], n, 1)
+    q, looks = 1 + NEWS_SIZE**2 * e["news"], np.isfinite(sd)
+    sd = np.where(looks, sd, 0.0)
+    for t in range(T):
+        s = max(t - delay, 0)
+        if t >= delay:
+            if s:
+                P = P + q[s - 1][:, None]
+            noise = sign * sd * (np.sqrt(ERR_CORR) * rng.standard_normal((M, 1)) + np.sqrt(1 - ERR_CORR) * rng.standard_normal((M, n)))
+            gain = np.where(looks, P / (P + sd**2), 0.0)
+            m, P = m + gain * (sign * e["lead"][s][:, None] + noise - m), P * (1 - gain)
+        yield lo(chance(m, P + q[s:t].sum(0)[:, None], T - t))
+
+
+def run_checks():
     from math import comb, erf, sqrt
 
     failed = []
@@ -168,3 +220,7 @@ if __name__ == "__main__":
 
     assert not failed, f"{len(failed)} event checks failed: " + "; ".join(failed)
     print("event checks passed")
+
+
+if __name__ == "__main__":
+    run_checks()
