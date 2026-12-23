@@ -1,6 +1,7 @@
 # Research error: design
 
-Status: **approved (2026-11-22). Step 1 built (order book, see "Step 1 result"); steps 2-3 not started.**
+Status: **approved (2026-11-22). Step 1 built (order book, see "Step 1 result"). Step 3 built
+(2026-12-22) with one change: research no longer evolves (see "Step 3"). Step 2 not started.**
 
 ## Problem
 
@@ -105,3 +106,90 @@ Not a gate (gate 2's setting, 6 seeds, 37000-37005, a market):
 3. **Current market:** the same rule with a known 50% start and the exact probability, which also
    fixes the README's other known issue. Forecasters would then see news times, and the Kalman trader
    needs a new job, since there would be no fixed error to learn. Phases 2-4 rerun (about 8 hours).
+
+## Step 3: the current market
+
+Approved 2026-12-22.
+
+**The rule.** As above, with every event starting at a known 50% and two differences:
+
+- **No delay.** The 2-tick delay leaves room for the order book's news traders; this market has none.
+  On frozen populations, prices absorbed 2% of a jump after one tick with the delay and 64-69% without.
+  Profit scores were about as noisy either way (standard error 0.3-0.5 a market on 600 markets,
+  against 0.03 on 1,000 with the old rule).
+- **The gene is the look's noise** (s.d. in lead points), and a market's research costs
+  `PRICE x 3.73 / noise`. So PRICE is what the design's research costs, in dollars. (Its average error is 0.057 with the
+  order book's delay. Without the delay it turned out to be 0.053.)
+
+**Why the price can't just be carried over.** Under the old rule 4x the research added $0.30-0.50 a
+market to one forecaster's gross profit. Under the new one it adds $25-35, for about $2, when the
+others stay as they are. What a whole evolving population does is not known.
+
+**How PRICE is chosen** (written before any run):
+
+1. Run 100 generations at each PRICE in 0.2, 0.6, 2 and 6, on seeds 900 and 901, which nothing else
+   uses. No PPO, no watchers and no hunting.
+2. A price qualifies if, over generations 50-99 on both seeds:
+   - forecasters average 5-60% of the bots, and there is never a generation without one;
+   - their median noise is at least a factor of 2 inside its limits (0.05 and 500);
+   - that median has settled: generations 50-74 and 75-99 differ by less than a factor of 1.5.
+3. Of those, take the one whose forecasters' average error is closest to 0.057, the old market's.
+4. If none qualifies, stop and rethink. Don't add conditions or prices to get a pass.
+
+**The Kalman trader is retired.** Its job was to learn a fixed error, which no longer exists. Mixing the
+estimate with the price instead would only shrink the position: `size x (mix - price)` with
+`mix = w x estimate + (1 - w) x price` is `w x size x (estimate - price)`.
+
+### Result of the sweep (2026-12-22): no price qualifies
+
+Generations 50-99, seeds 900 / 901:
+
+| PRICE | forecasters, average share | generations without any | price gap now | why it fails |
+|---|---|---|---|---|
+| 0.2 | 56% / 66% | 2 / 0 | 0.140 / 0.149 | extinction, share, noise at its limit |
+| 0.6 | 40% / 25% | 2 / 3 | 0.136 / 0.178 | extinction |
+| 2 | 62% / 62% | 0 / 0 | 0.174 / 0.195 | share, never settles |
+| 6 | 21% / 48% | 1 / 1 | 0.201 / 0.200 | extinction |
+
+**Why: an arms race.** Research pays by being better than the other forecasters', not by being good. So
+each line buys more and trades bigger, profits after research fall to nothing, the forecasters die back
+or die out, and prices drift up to 49 cents from the truth. A few newcomers with cheap research then
+earn a fortune, multiply, and the race starts again, every 20-50 generations. It happens at every price
+tried, so a fifth price isn't the answer.
+
+**The change.** What the arena asks about being copied doesn't need research to evolve. So every
+forecaster gets the design's look (3.73 lead points; average error 0.053 here, 0.057 with the order book's delay) for a fixed $0.60 a market,
+about what evolved forecasters paid before ($0.58-0.71). Size, strategy and numbers still evolve. The
+race stays available (`arena.evolve --race`) as a result of its own.
+
+**The one test of it** (written before the run): 100 generations on seeds 910 and 911, unused so far. It
+passes if, over generations 50-99 on both, forecasters average 5-60% of the bots and never die out.
+There is nothing to tune. If it fails, stop and ask.
+
+**Result: it passes.** Over generations 50-99:
+
+| seed | forecasters, average (lowest-highest) | price gap now | forecaster profit after research | news priced in after 1 tick |
+|---|---|---|---|---|
+| 910 | 30% (15-45%) | 0.035 | +0.79 | 63% |
+| 911 | 28% (11-41%) | 0.037 | +0.88 | 63% |
+
+The boom-and-bust is milder: the fewer forecasters there are, the more each earns (correlation -0.71 and
+-0.76). An extra run with watchers (seed 910) looks the same: 26% (13-40%), gap 0.036.
+
+### Found on the way: a one-line rule beats everything (2026-12-22)
+
+On the trial population (seed 910, 100 generations), a forecaster that **bids twice as far from the last
+price as its estimate says** nets +9 to +19 a market on 400 markets in each of three snapshots, where a
+plain forecaster nets about 0. Real and expected profit agree, so it isn't a scoring fault.
+
+First guess, wrong: that averaging many cautious estimates makes the price under-react. If so, the rule
+would earn nothing when all forecasters share the same noise. It earned more (+28 and +33).
+
+What does explain most of it, by switching momentum bots off (300 markets, snapshots 1 and 3, noise
+half shared as usual): +18.5 falls to +3.6, and +20.1 to +3.1. With all noise shared as well (snapshot 1)
+it is -3.5. Momentum bots' orders push the price away from what forecasters believe. Forecasters earn
+money correcting that, and a trader that reacts harder takes it from them. Evolution can't find the rule
+because the genome has no gene for it.
+
+So PPO is compared with two simple rules at equal risk, plain forecasters and this one
+(`ppo.one_line`). That was decided before the five-seed rerun trained any agent.

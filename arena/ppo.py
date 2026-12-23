@@ -177,9 +177,13 @@ def train(pop, iters, watch, number=0, seed=0, log=print):
 
 
 def at_risk(risk, risks, profits):
-    """What the simple rule earns at this risk: read off the line through its sizes (held at the ends)."""
+    """What the simple rule earns at this risk: read off the line through its sizes (held at the ends).
+    profits: one number a size, or one array a size (say, profit by market)."""
     order = np.argsort(risks)
-    return np.interp(risk, np.asarray(risks)[order], np.asarray(profits)[order])
+    risks, profits = np.asarray(risks)[order], np.asarray(profits)[order]
+    i = np.clip(np.searchsorted(risks, risk), 1, len(risks) - 1)
+    w = np.clip((risk - risks[i - 1]) / (risks[i] - risks[i - 1]), 0, 1)
+    return (1 - w) * profits[i - 1] + w * profits[i]
 
 
 def compare(agent, snaps, number, n_markets=1000):
@@ -271,10 +275,9 @@ if __name__ == "__main__":
                              *((f"one-line rule {z}", push.start + i) for i, z in enumerate(PUSH_SIZES))]:
                 print(f"   {label:20s} net {mean[j] - cost:+.2f} +- {se[j]:.2f}, risk {rk[j]:.1f} | by snapshot {(profit[:, j].mean(1) - cost).round(1)}")
             for label, k in (("plain forecaster", plain), ("one-line rule", push)):
-                near = k.start + np.argmin(abs(rk[k] - rk[0]))
-                d = profit[:, 0] - profit[:, near]
-                print(f"   {label} at PPO's risk: net {at_risk(rk[0], rk[k], mean[k]) - cost:+.2f}; PPO minus the nearest"
-                      f" size: {d.mean():+.2f} +- {np.sqrt((d.var(1) / d.shape[1]).sum()) / len(d):.2f}")
+                d = profit[:, 0] - at_risk(rk[0], rk[k], profit[:, k].swapaxes(0, 1))  # on the same markets
+                print(f"   {label} at PPO's risk: net {at_risk(rk[0], rk[k], mean[k]) - cost:+.2f}; PPO minus it:"
+                      f" {d.mean():+.2f} +- {np.sqrt((d.var(1) / d.shape[1]).sum()) / len(d):.2f}")
             # What it learned: each action regressed on the (standardised) features.
             X = h["test_obs"]
             X = (X - X.mean(0)) / (X.std(0) + 1e-9)

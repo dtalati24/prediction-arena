@@ -1,4 +1,4 @@
-"""Every module's checks in one command. It never trains anything and writes no files.
+"""Every module's checks in one command. It trains nothing and saves no results.
 
     python -m arena.check          # quick: the current market and its bots
     python -m arena.check --full   # bigger samples, plus the order book (a few minutes)

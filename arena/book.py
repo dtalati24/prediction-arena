@@ -441,8 +441,8 @@ def bench():
     from time import perf_counter
 
     from arena import RUNS, events
-    from arena.evolve import ERR_CORR, N_EVO, WALLETS, make_orders
-    from arena.market import simulate
+    from arena.evolve import WALLETS, Estimates, make_orders
+    from arena.market import draw_events, simulate
 
     M, T, PROS, SLOTS = 400, events.T, 106, 140
     N = PROS + SLOTS
@@ -450,10 +450,9 @@ def bench():
     pop = dict(np.load(RUNS / "pop.npz"))
 
     def current(seed):
-        rng = np.random.default_rng([seed, 1])
-        z = np.sqrt(ERR_CORR) * rng.standard_normal((M, 1)) + np.sqrt(1 - ERR_CORR) * rng.standard_normal((M, N_EVO))
         start = perf_counter()
-        simulate(make_orders(pop, z * pop["sigma"]), WALLETS, n_markets=M, seed=seed)
+        event = draw_events(M, seed)
+        simulate(make_orders(pop, Estimates(pop, event, seed)), WALLETS, n_markets=M, seed=seed, event=event)
         return perf_counter() - start
 
     def book(seed, worst):

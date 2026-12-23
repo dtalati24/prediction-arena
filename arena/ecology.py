@@ -79,7 +79,7 @@ def population(seed, maker=None):
         rank=np.zeros(PROS),
         board=np.arange(PROS) % 2,
         retail=RETAIL_MEDIAN * np.exp(RETAIL_SD * rng.standard_normal(RETAIL_ACCOUNTS)),
-        cut=np.zeros(PROS),  # cents a maker quotes inside its own spread (the undercut test)
+        cut=np.zeros(PROS),  # cents a maker quotes inside its own spread, where there is room (the undercut test)
         **{k: np.full(PROS, float(g[k])) for k in ("half", "shade", "response", "learn")},
     )
     for k in (MOMENTUM, CONTRARIAN):
@@ -621,7 +621,7 @@ def gate():
         ("book two-sided on over 80% of ticks", r["two_sided"] > 0.8, f"{r['two_sided']:.1%}"),
         ("gap under half of holding the opening price", r["gap"] < hold / 2, f"{r['gap']:.3f} vs {hold:.3f} (without informed traders {blind['gap']:.3f})"),
         (f"median spread at most {MOST_SPREAD}c", r["spread"] <= MOST_SPREAD, f"{r['spread']:.1f}c"),
-        ("no profitable undercut", gains.mean() <= 2 * gains_se, f"one maker 1c tighter: {gains.mean():+.2f} +- {gains_se:.2f} a market"),
+        ("no profitable undercut", gains.mean() <= 2 * gains_se, f"one maker up to 1c tighter: {gains.mean():+.2f} +- {gains_se:.2f} a market"),
         ("makers pay for themselves on fresh seeds", r["profit"] > 2 * r["se"], f"{r['profit']:+.2f} +- {r['se']:.2f} a market"),
         ("...without a subsidy: also where no institution trades", alone > 2 * alone_se, f"{alone:+.2f} +- {alone_se:.2f} a market"),
     ]

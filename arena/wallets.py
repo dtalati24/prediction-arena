@@ -10,15 +10,19 @@ Does that ledger hold exploitable information? This tests the simplest user of i
 watcher that copies (or fades) the wallets at the top (or bottom) of a public leaderboard.
 
 Run `python -m arena.wallets` for the checks and the experiment (needs the runs/pop*.npz files
-from arena.evolve).
+from arena.evolve; name some, e.g. `pop pop_seed1`, to test only those).
 """
+import sys
+
 import numpy as np
 
 from arena import RUNS
-from arena.evolve import N_EVO, N_PUNT, NAMES, WALLETS, drop_in, labels, population_number
+from arena.evolve import N_EVO, N_PUNT, NAMES, WALLETS, drop_in, forecaster, labels, population_number
 from arena.market import simulate
 
-BOARD, TEST = 1001, 1002  # first number of the seeds for leaderboard and test markets, so no two uses share events
+# First number of the seeds of each use's markets, so no two share events. (A longer seed isn't enough:
+# numpy gives [5] and [5, 0] the same numbers.) TRAIN and DECAY, 1003 and 1004, are in ppo.py and decay.py.
+BOARD, TEST, HUNT, COPY = 1001, 1002, 1005, 1006  # leaderboards, PPO's tests, arena.hunt, this experiment
 
 
 def idle(base, est, size):
@@ -86,7 +90,8 @@ if __name__ == "__main__":
     # Experiment: in each evolved population, rank wallets on 2000 past markets, then drop in one
     # watcher on 2000 new markets. Same seed for every watcher, so differences are paired.
     pops = {f.stem: dict(np.load(f)) for f in sorted(RUNS.glob("pop*.npz"))
-            if "fee" not in f.stem and "watch" not in f.stem}  # no fee, no wallet watchers
+            if "fee" not in f.stem and "watch" not in f.stem  # no fee, no wallet watchers
+            and f.stem in (sys.argv[1:] or [f.stem])}
     assert pops, "run arena.evolve first (it saves the final population)"
     M = 2000
     names = np.array(NAMES + ["punter"])
@@ -94,12 +99,15 @@ if __name__ == "__main__":
         boards = leaderboard(pop, M, seed=[BOARD, population_number(f)])
         kind = np.r_[labels(pop), np.full(N_PUNT, len(NAMES))]
         print(f"== {f}")
+        p, r = drop_in(pop, forecaster, M, seed=[COPY, population_number(f)])
+        print(f"   a plain forecaster instead: expected profit after research {p.mean() - r['research']:+.2f}"
+              f" +- {p.std() / np.sqrt(M):.2f}/market, risk {r['profit'][:, -1].std():.1f}")
         for by, board in boards.items():
             rank = np.argsort(-board)  # best first
             for k in [1, 10]:
                 for side, watch in [("top", rank[:k]), ("bottom", rank[-k:])]:
                     who = ", ".join(f"{n} {c}" for n, c in zip(*np.unique(names[kind[watch]], return_counts=True)))
                     for sign, verb in [(1, "copy"), (-1, "fade")]:
-                        p, r = drop_in(pop, watcher(watch, sign), M, seed=[TEST, population_number(f)])
+                        p, r = drop_in(pop, watcher(watch, sign), M, seed=[COPY, population_number(f)])
                         print(f"   by {by}: {verb} {side} {k:2d} ({who}): expected profit {p.mean():+.2f}"
                               f" +- {p.std() / np.sqrt(M):.2f}/market, risk {r['profit'][:, -1].std():.1f}", flush=True)

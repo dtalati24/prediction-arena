@@ -410,3 +410,73 @@ speed weights, plotting, and how stage 3 searches maker settings.
   [Buergi, Deng and Whelan](https://www2.gwu.edu/~forcpgm/2026-001.pdf)
 - Polymarket trade sizes (secondary report):
   [Casino.org](https://www.casino.org/news/prediction-market-users-mostly-small-act-like-day-traders/)
+
+## Third gate: decisions, written before it was built (2026-12-22)
+
+One attempt, then pass or write up the failure. These settle the audit's open list.
+
+1. **Makers stay blind.** They buy no research. They use only what is public: the opening price, that news
+   has landed, the time left, and customers' trades.
+2. **Makers quote by how unsure they are.** Two faults go together: after news they reopened around an old
+   price that could crawl only a few cents a tick, and they ignored the time left, when prices move most.
+   - Each maker tracks its doubt about the hidden lead, a variance U. It grows by 1 a tick, by 26 when
+     news lands (the event's own numbers), and shrinks by `learn x |f|` of itself when customers trade
+     (f is the order flow of -1..1 that already moves its centre). It starts at the public opening's variance.
+   - `doubt`, in cents, is how far the price moves if the lead is off by sqrt(U), at its centre and the
+     time left: `100 x pdf(z) x sqrt(U / (1.5 x left))` with `z` the normal quantile of its centre.
+   - Half-spread = `half x doubt`, at least 0.5c. Its centre moves by `response x doubt x f`.
+   - `widen` and `pull` go: doubt does their job. Genes: half, size, shade, response, learn.
+3. **No cartels.** The search no longer takes the most profitable setting. Among those where makers earn
+   more than 2 standard errors and the book is two-sided on over 80% of ticks, it takes the narrowest
+   median spread. If none pays, it takes the most profitable, which will fail the gate.
+4. **Retail stays as gate 2 measured it.** There is no better evidence for its limit or sizes, so the
+   audit's warnings about them stand, pass or fail.
+5. **The gate**, on seeds 42000-42009 (search 40000-40001, validation 41000-41003, trying things out 43000s):
+   - under 5x slower than the current market;
+   - book two-sided on over 80% of ticks;
+   - price gap under half of what holding the opening price gives;
+   - makers' profit above 2 standard errors, and also where no institution trades;
+   - median spread at most 6c: twice the 2.8c a contract that retail loses in the real data, rounded up;
+   - no profitable undercut: one maker quoting 1c tighter on both sides doesn't earn more than it did, by
+     over 2 standard errors of the paired difference.
+6. A failed gate exits with an error.
+
+## Third gate: failed, close (2026-12-22)
+
+The search tried 91 settings and chose half 1, size 0.1, shade 20, response 0.5, learn 0.5, at 63.5 retail
+orders a market. One gate was run, on seeds 42000-42009. Its code had been rehearsed on two practice seeds;
+nothing was changed after the rehearsal.
+
+| test | result |
+|---|---|
+| under 5x slower | 1.71x, pass |
+| two-sided on over 80% of ticks | 92.1%, pass |
+| gap under half of holding the opening price | 0.071 vs 0.177, pass |
+| median spread at most 6c | 2.4c (average of the ten seeds' medians; 2c with all ticks pooled), pass |
+| makers pay for themselves | +7.33 +- 2.35 a market, pass |
+| ...also where no institution trades | +3.51 +- 2.15 a market, **fail** (needed 4.30) |
+| no profitable undercut | one maker up to 1c tighter gains +0.90 +- 0.10 a market, **fail** |
+
+**What it shows.** Quoting by doubt fixed what sank gate 2: blind makers now earn money at a 2.4c spread,
+where they lost 32 a market before. But the setting isn't stable. A maker that quotes tighter more
+than doubles its profit (+0.73 to +1.62), so competition should cut the spread further. "Up to 1c", because a
+third of its quotes were already as tight as the market allows and didn't change. The no-institution result is positive but
+too noisy to count.
+
+**Where competition would stop** (exploratory: practice seeds 43010-43013, every maker at the same
+half-spread gene, the rest unchanged):
+
+| half | all makers, a market | what one gains by cutting 1c |
+|---|---|---|
+| 1 (the gate's) | +9.58 +- 1.90 | +0.94 +- 0.14 |
+| 0.75 | +3.33 +- 2.43 | +0.33 +- 0.21 |
+| 0.5 | -13.52 +- 3.43 | -0.21 +- 0.17 |
+
+So undercutting may stop paying about where makers' profit reaches zero, as it should in a competitive
+market. That is a guess: the last two gains are both within 2 standard errors of zero, and retail's volume
+changes with the spread too. It suggests asking next whether evolving makers settle there,
+instead of searching for one setting that all makers share. That is a design decision, so stages 4-5
+stay blocked until it's made. The grid's largest `shade` and `learn` were chosen, so better settings may
+lie beyond it.
+
+Seeds now used: 40000-40001, 41000-41003, 42000-42009, 43000-43013.

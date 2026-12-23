@@ -37,9 +37,10 @@ from arena import FIGURES, RUNS
 from arena.evolve import (FORECAST, N_EVO, N_MARKETS, NAMES, WATCH, WATCHED, drop_in, forecaster, labels,
                           next_generation, population_number, research_cost, targets, watch_stats)
 from arena.hunt import free_slots
+from arena.events import STREAM
 from arena.market import EVOLUTION, LOCK, stream
-from arena.ppo import LR, Agent, rl_trader, update, watch_list
-from arena.wallets import WALLETS, top_and_bottom
+from arena.ppo import LR, TRAIN, Agent, rl_trader, update, watch_list
+from arena.wallets import COPY, HUNT, TEST, WALLETS, top_and_bottom
 
 VERSIONS = ["forecaster", "frozen", "learning"]
 DECAY = 1004  # first number of these markets' seeds, so none of them is one the population evolved on
@@ -52,7 +53,8 @@ def matched_control(pop, make, seed, look, size, hunted, prev, n_markets=N_MARKE
     """What this generation's hunters do to the trader, on the same markets.
 
     hunted: this generation's (expected profit, simulation). Replayed twice: with the hunters idle,
-    and with them copying last generation's best forecaster, scaled to a similar position size.
+    and with them copying last generation's best forecaster, scaled to a similar position size. (The
+    scale is measured on these same markets, so the control is for comparison: no bot could trade it.)
     Returns REPLAY without the generation: how many hunters, how many times the trader's position they
     copy between them (minus any that bet against it), the trader's expected profit idle / hunted / control, each hunter's real profit
     hunted / control, and their total final position in shares hunted / control (all nan but the
@@ -148,66 +150,13 @@ def run(pop, version, agent, gens, seed, log=print, lock=False, plant=0, watch_s
     return {k: np.array(v) for k, v in hist.items()}
 
 
-def cost_of_copying(histories):
-    """One row per run, averaged over its replays: what copiers do to the trader, on the same markets.
-
-    Returns dicts: profit after research with copiers idle / on the trader / on a forecaster, the mean and
-    standard error of the paired differences, each copier's real profit, and how much they copied.
-    """
-    rows = []
-    for name, h in histories.items():
-        d = dict(zip(REPLAY, h["replay"][np.isfinite(h["replay"]).all(1)].T))
-        research, n = h["research"].mean(), len(d["idle"])
-        row = dict(name=name, replays=n, of=len(h["replay"]), hunters=d["hunters"].mean(), copied=d["copied"].mean(),
-                   hunter_profit=d["hunter_profit"].mean(), control_hunter_profit=d["control_profit"].mean())
-        for k in ("idle", "hunted", "control"):
-            row[k] = d[k].mean() - research
-        for k in ("hunted", "control"):
-            diff = d[k] - d["idle"]
-            row[k + "_cost"], row[k + "_se"] = diff.mean(), diff.std(ddof=1) / np.sqrt(n)
-        rows.append(row)
-    return rows
-
-
-def cost_chart(steps):
-    """What does being copied cost? steps: {copy-size mutation: rows of cost_of_copying}, a row of panels each."""
-    import matplotlib.pyplot as plt
-
-    ink, soft, grey, orange, blue = "#191919", "#666666", "#9c9c9c", "#f47230", "#257de0"
-    fig, ax = plt.subplots(len(steps), 2, figsize=(11, 0.6 + 3.4 * len(steps)), squeeze=False, sharex="col",
-                           gridspec_kw=dict(width_ratios=[1.5, 1]))
-    for (left, right), (step, rows) in zip(ax, steps.items()):
-        y = np.arange(len(rows))
-        for i, d in enumerate(rows):
-            left.plot([d["idle"], d["hunted"]], [i, i], color=orange, lw=2, alpha=0.5, zorder=1)
-            left.annotate(f"{d['hunted_cost'] / d['idle']:+.0%}" if d["idle"] > 0 else f"{d['hunted_cost']:+.1f}",
-                          (d["hunted"], i), (0, 9), textcoords="offset points", ha="center", fontsize=9, color=ink)
-        for a, keys in ((left, [("idle", grey, "o", "nobody copies"), ("control", blue, "D", "same bots copy a forecaster instead"),
-                                ("hunted", orange, "o", "bots copy the trader")]),
-                        (right, [("control_hunter_profit", blue, "D", None), ("hunter_profit", orange, "o", None)])):
-            for k, c, m, label in keys:
-                a.scatter([d[k] for d in rows], y, s=70, color=c, marker=m, edgecolor="white", linewidth=1.5, label=label, zorder=3)
-            a.axvline(0, color=grey, lw=1)
-            a.grid(axis="x", color="#eeeeee")
-            a.set_axisbelow(True)
-            a.spines[["top", "right", "left"]].set_visible(False)
-            a.tick_params(length=0, colors=soft)
-            a.set_ylim(len(rows) - 0.5, -0.6)
-        left.set_yticks(y, [f"population {population_number(d['name'])}\n{d['hunters']:.0f} copiers, {d['copied']:.1f}x its trades" for d in rows], color=ink)
-        right.set_yticks(y, [])
-        left.set_title(f"The trader's profit ({step} copy-size mutation)", loc="left", fontsize=11, color=ink)
-        right.set_title("Each copier's profit", loc="left", fontsize=11, color=ink)
-    for a in ax[-1]:
-        a.set_xlabel("profit per market", color=soft)
-    ax[0, 0].legend(loc="lower left", bbox_to_anchor=(-0.02, 1.12), ncol=3, frameon=False, fontsize=9)
-    fig.suptitle("What does being copied cost?", x=0.01, ha="left", fontsize=15, fontweight="bold", color=ink)
-    fig.tight_layout()
-    return fig
-
-
 def check(quick=False):
     """A short run of every version, with planted hunters and the matched control."""
     from arena.evolve import random_population
+    # No two experiments share events: the seeds they really use, for populations 0-4 (evolution's are [0-4, g]).
+    seeds = [s for n in range(5) for s in ([HUNT, n], [COPY, n], *([k, n, i] for k in (TEST, TRAIN, DECAY) for i in range(5)),
+                                           *([n, g] for g in range(5)))]
+    assert len({stream(s, STREAM).random() for s in seeds}) == len(seeds), "two experiments share events"
     pop = random_population(np.random.default_rng(1), watchers=True)
     pop["alpha"][pop["kind"] == FORECAST] = 50
     agent, M = Agent(), 20 if quick else 100
@@ -216,8 +165,12 @@ def check(quick=False):
     assert rows.shape == (3, len(REPLAY)) and np.isfinite(rows[1:]).all(), rows
     assert np.array_equal(rows[:, REPLAY.index("hunted")][1:], h["agent"][1:]), "the replay isn't of the same markets"
     assert tuple(rows[0, 1:3]) == (10, 2.5), "10 hunters at 0.25x should start on the trader"
-    row, = cost_of_copying({"pop": h})
-    assert row["replays"] == np.isfinite(rows).all(1).sum() and np.isclose(row["hunted"] - row["idle"], row["hunted_cost"])
+    # Hunters that hold nothing change nothing, so the replay must give the same profit to the cent.
+    still = {k: v.copy() for k, v in pop.items()}
+    j = free_slots(pop, [], 3)
+    still["kind"][j], still["alpha"][j], still["target"][j], still["age"][:] = WATCH, 0, WALLETS, 1
+    row = matched_control(still, forecaster, [DECAY, 7], 3.73, 50, drop_in(still, forecaster, M, [DECAY, 7], look=3.73, size=50), np.zeros(N_EVO), M)
+    assert row[0] == 3 and row[2] == row[3] == row[4], f"the replay isn't of the same markets: {row[2:5]}"
     torch.manual_seed(0)
     start = Agent().state_dict()
 
@@ -266,7 +219,7 @@ if __name__ == "__main__":
             np.savez(RUNS / f"{kind}_{out}_{version}.npz", **h)
             print(f"saved runs/{kind}_{out}_{version}.npz", flush=True)
 
-    else:  # report: one chart for the original populations, one for those with wallet watchers, and the cost of being copied
+    else:  # report: one chart for the original populations, one for those with wallet watchers, and how long planted copiers last
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
@@ -338,17 +291,8 @@ if __name__ == "__main__":
             fig.savefig(path, dpi=120)
             print(f"chart saved to figures/{path.name}")
 
-        reruns = {}
-        for step, word in ((0.02, "small"), (0.1, "large")):
-            files = sorted(RUNS.glob(f"rerun_pop_watch*_lock10_step{step:g}_frozen.npz"))
-            if files:
-                reruns[word] = cost_of_copying({f.stem.removeprefix("rerun_").split("_lock")[0]: np.load(f) for f in files})
-                print(f"== what being copied costs, {word} copy-size mutation ({step:g}); profit per market after research")
-                for d in reruns[word]:
-                    print(f"   {d['name']:16s} idle {d['idle']:+.2f} | copied {d['hunted_cost']:+.2f} +- {d['hunted_se']:.2f}"
-                          f" ({d['hunted_cost'] / d['idle']:+.0%}) | copying a forecaster {d['control_cost']:+.2f} +- {d['control_se']:.2f}"
-                          f" | {d['hunters']:.1f} copiers, {d['copied']:.1f}x | each earns {d['hunter_profit']:+.2f}, on a forecaster"
-                          f" {d['control_hunter_profit']:+.2f} | {d['replays']}/{d['of']} replays")
-        if reruns:
-            cost_chart(reruns).savefig(FIGURES / "copying.png", dpi=130)
-            print("chart saved to figures/copying.png")
+        for f in sorted(RUNS.glob("rerun_*_lock10_*.npz")):
+            h = np.load(f)
+            n, G = h["hunters"], len(h["hunters"])
+            print(f"== {f.stem}: planted copiers {n[0]}, then {n[1:6]}; gone after {np.argmax(n == 0) if (n == 0).any() else G} generations,"
+                  f" present in {100 * (n[20:] > 0).mean():.0f}% of generations after 20; each earned {np.round(h['hunter_profit'][:3], 1)} at first")

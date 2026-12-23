@@ -1,46 +1,39 @@
-# Where this stands (2026-11-23)
+# Where this stands (2026-12-22)
 
-A note to pick the work up from. Details live in [order-book-design.md](order-book-design.md) and
-[research-error-design.md](research-error-design.md).
+A note to pick the work up from. Results: [results-2026-12.md](results-2026-12.md). Designs:
+[research-error-design.md](research-error-design.md) and [order-book-design.md](order-book-design.md).
 
 ## Done
 
-1. **Phases 1-4** on the current (LMSR) market: evolution, hunting, PPO, edge decay. Results in the
-   README.
-2. **Order-book rebuild, stages 1-2:** `arena/events.py` (exact probability) and `arena/book.py`
-   (matching engine) passed their gates.
-3. **Stage 3 (`arena/ecology.py`, the trader roles):** failed both gates. The audit then found the
-   second verdict overstated (settings compared at unequal retail) and fixed that, free research,
-   by-market standard errors and maker profit before research.
-4. **Research fix, step 1 (order book only):** research is now noisy looks at the hidden lead, and the
-   estimate is the exact best guess from them, so nothing in a trader's own past improves on it.
-   All checks pass (18 event, 17 book, 36 role); six planted bugs are each caught; the current
-   market's reference results are unchanged.
-5. **Retail measured from real trade data** (`arena/retail_data.py`), with the limits of what it means
-   written down in the audit.
+1. **Research fix on the current (LMSR) market.** Research is noisy looks at the hidden lead, the true
+   probability is exact, and every random stream is separate. Research quality no longer evolves, because
+   that became an arms race.
+2. **Phases 2-4 rerun on five seeds.** Being copied helps the trader, and copying
+   pays only in small amounts; a one-line rule beats PPO in eight of ten populations.
+3. **One check command,** `python -m arena.check` (about 20 seconds, saves no results).
+4. **Order book, stages 1-2** passed. **Stage 3 failed its third gate** on two of seven conditions: one
+   maker can profitably undercut the rest, and makers' profit where no institution trades is too noisy.
 
 ## To do, in order
 
-1. **Step 2, decide what gate 3 needs** (audit's open list):
-   - Do makers need research at all?
-   - Retail's price limit and order sizes (fill-only data, a shallow book, accounts running out of
-     money).
-   - Maker cartels: cap the spread and require that undercutting doesn't pay.
-   - Let makers act on the time left (public, and where they lose).
-   - Then seal one gate on unused seeds.
-2. **Smaller open items:** institutions fill only 4-7% of capital; log-odds stop at +-6; the blind gap
-   benchmark is weak; capital, institution-share, fee and longshot sensitivities not run.
-3. **Step 3, the current market:** the same research rule with a known 50% start and the exact
-   probability. That fixes both README known issues. The Kalman trader needs a new job. Phases 2-4
-   rerun, about 8 hours.
-4. **Stages 4-5** of the order book: not started, and blocked on 1.
+1. **Order book: decide how makers' spreads are chosen.** Undercutting may stop paying about where
+   makers' profit reaches zero, so let makers evolve and see if they settle there. Stages 4-5 wait for this.
+2. **Copiers with a price limit** (current market): do large ones still lose?
+3. **Live viewer** ([live-viewer-design.md](live-viewer-design.md)): a cartoon view of one market
+   slowed down, with its order book, and the populations evolving. A 2D browser page was chosen; video
+   and 3D come later. About half a day, and doesn't depend on 1-2.
+
+## Before letting anyone else's bot in
+
+A trading function is handed the true probabilities (`truth`) and the research object, because test oracles
+need them. The bots here don't use them. A bot from outside must not be given either.
 
 ## Rules for this work
 
-- Seeds already used: 1000s, 2000s, 5000-7999, 9000s, 10000-15001, 30000-37005. Gates use new ones.
-- `python -m arena.evolve` runs 1000 generations and overwrites `runs/pop.npz`; don't run it just for
-  its checks. `python -m arena.ecology search` overwrites `runs/stage3_setting.npz`.
-- Checks: `python -m arena.events`, `python -m arena.book`, `python -m arena.ecology`.
+- Seeds already used: 1000s, 2000s, 5000-7999, 9000s, 10000-15001, 30000-37005, 40000-43013.
+  Gates use new ones. Current market: 0-4, 900-901, 910-911.
+- `python -m arena.evolve` runs 1000 generations and overwrites `runs/pop.npz`. `python -m arena.ecology search` overwrites `runs/stage3_setting.npz`.
+- Checks: `python -m arena.check`, and `--full` for bigger samples and the order book (2-5 minutes).
 - Data: Kalshi's API isn't used (its terms don't allow it). Recheck Polymarket's terms before any
   commercial use. Downloaded data stays in `data/`, which isn't committed.
 - Not-a-gate numbers (gate 2's setting, seeds 37000-37005, a market): makers -16.9 +- 4.0, news

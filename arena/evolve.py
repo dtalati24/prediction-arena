@@ -21,7 +21,7 @@ import numpy as np
 from scipy.special import expit
 
 from arena import FIGURES, RUNS, events
-from arena.market import EVOLUTION, RESEARCH, draw_events, lo, simulate, stream
+from arena.market import EVOLUTION, LOCK, PUNTERS, RESEARCH, draw_events, lo, simulate, stream
 from arena.measure import SCALARS, dashboard, measure, perfect
 
 TREND, FORECAST, WATCH = 0, 1, 2
@@ -36,7 +36,7 @@ INSIDER_LEAD = 10  # insiders see the true probability this many ticks ahead
 INSIDER_SIZE = 200  # insider holds this many shares per unit of log-odds mispricing
 PRICE = 0.6         # dollars a market for research with looks of noise LOOK_SD (accuracy isn't free);
                     # a forecaster pays PRICE * LOOK_SD / its look noise
-LOOK_SD = 3.73      # lead points: the noise that gives an average error of 0.057 (docs/research-error-design.md)
+LOOK_SD = 3.73      # lead points: the noise that gives an average error of 0.053 (docs/research-error-design.md)
 LOOK_MIN, LOOK_MAX = 0.05, 500.0
 N_DIE = 20          # bottom 20% replaced each generation
 TOURNAMENT = 3
@@ -133,7 +133,7 @@ def make_orders(pop, est):
     watchers target alpha x (watched wallet's position now - lag ticks ago) as a market order.
     """
     is_trend, fc = pop["kind"] == TREND, np.flatnonzero(pop["kind"] == FORECAST)
-    ev, ins = slice(0, N_EVO), slice(N_EVO + N_PUNT, None)
+    ev, ins = slice(0, N_EVO), slice(N_EVO + N_PUNT, N_EVO + N_PUNT + N_INS)  # a dropped-in trader, after these, gets no order
     w = np.flatnonzero(pop["kind"] == WATCH)
     if len(w):
         tgt = pop["target"][w]
@@ -302,6 +302,47 @@ def evolve(generations=300, seed=0, fee=FEE, progress=False, watchers=False, n_m
     return pop, {k: np.array(v) for k, v in hist.items()}, {k: np.array([p[k] for p in snaps]) for k in pop}
 
 
+def chart(h, path):
+    """h: the history evolve() returns."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    n_lab, watchers = h["share"].shape[1], "watched" in h
+    names, colors = NAMES[:n_lab], ["tab:red", "tab:green", "tab:blue", "tab:purple", "tab:orange"][:n_lab]
+    gens = np.arange(len(h["gap"]))
+    rows = 3 if watchers else 2
+    fig, ax = plt.subplots(rows, 2, figsize=(11, 3.5 * rows), sharex=True)
+    ax[0, 0].stackplot(gens, h["share"].T, labels=names, colors=colors, alpha=0.8)
+    ax[0, 0].set_title("share of the bots")
+    ax[0, 0].legend(loc="upper left", fontsize=8)
+    for k in range(n_lab):
+        ax[0, 1].plot(gens, h["fitness"][:, k], color=colors[k], label=names[k])
+    ax[0, 1].axhline(0, color="grey", lw=0.5)
+    ax[0, 1].set_yscale("symlog", linthresh=1)  # rare herds hand one generation's forecasters 100x the usual
+    ax[0, 1].set_title("average profit per market, after research (log scale past 1)")
+    ax[1, 0].plot(gens, h["alpha"][:, 2], color="tab:blue", label="forecaster size (cap 100)")
+    ax[1, 0].plot(gens, h["lag"], color="tab:red", label="trend lookback (ticks)")
+    ax[1, 0].legend(fontsize=8)
+    ax[1, 0].set_title("typical traits (median)")
+    ax[1, 1].plot(gens, h["gap_now"], color="black")
+    ax[1, 1].set_title("how far the price is from the truth (0.04 = 4 cents)")
+    if watchers:
+        ax[2, 0].stackplot(gens, h["watched"][:, :-1].T, labels=WATCHED[:-1], colors=colors + ["tab:gray"], alpha=0.8)
+        ax[2, 0].legend(loc="upper left", fontsize=7)
+        ax[2, 0].set_title("what the watchers watch (share of watchers)")
+        ax[2, 1].plot(gens, h["watch_lag"] / WATCH_LAG_MAX, label=f"lookback / {WATCH_LAG_MAX} ticks")
+        ax[2, 1].plot(gens, h["watch_ppr"], label="share ranking by profit per risk")
+        ax[2, 1].plot(gens, h["watch_rank"], label="leaderboard spot (0 top, 1 bottom)")
+        ax[2, 1].set_ylim(-0.02, 1.02)
+        ax[2, 1].legend(fontsize=7)
+        ax[2, 1].set_title("watcher traits (median)")
+    for a_ in ax[-1]:
+        a_.set_xlabel("generation")
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+
+
 def population_number(name):
     """Which population a runs/ file came from: 1 for pop_watch_seed1, 0 without a seed in the name."""
     return int(name.rsplit("_seed", 1)[1].split("_")[0]) if "_seed" in name else 0
@@ -331,6 +372,24 @@ def check(quick=False):
         (_, a, snaps), (_, b, _) = evolve(gens, watchers=w, n_markets=M), evolve(gens, watchers=w, n_markets=M)
         assert all(np.array_equal(a[k], b[k], equal_nan=True) for k in a), "not deterministic"
         assert (snaps["age"].max(1) == gens - 1).any(), "a snapshot should be a population that traded"
+
+    # A dropped-in trader gets no order, and nobody's knowledge of the future, unless it makes its own.
+    pop = random_population(np.random.default_rng(0))
+    p, r = drop_in(pop, lambda base, est, size: base, 50, 3)
+    assert (r["shares"][:, -1] == 0).all() and (p == 0).all(), "a trader that does nothing traded"
+
+    # Expected profit values a trade at the truth of its own tick.
+    def one_trade(base, est, size):
+        def fn(t, price_hist, truth, shares, rng):
+            d, a, e = base(t, price_hist, truth, shares, rng)
+            d[:, -1] = 10 * (t == 50)
+            return d, a, e
+        return fn
+    p, r = drop_in(pop, one_trade, 50, 3)
+    assert np.allclose(p, 10 * (r["truth"][50] - r["fills"][50])), "a trade is valued at another tick's truth"
+
+    # Every use of random numbers has its own stream.
+    assert len({events.STREAM, PUNTERS, RESEARCH, EVOLUTION, LOCK}) == 5, "two uses share random numbers"
 
     # Research has its own random stream: another research seed leaves the events and the punters alone.
     pop = random_population(np.random.default_rng(0))
@@ -456,10 +515,6 @@ def check(quick=False):
 
 
 if __name__ == "__main__":
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
     check()
 
     # The default run is the main setup; other fees/seeds/lengths get suffixed output files.
@@ -484,7 +539,6 @@ if __name__ == "__main__":
 
     n_lab = h["share"].shape[1]
     names = NAMES[:n_lab]
-    colors = ["tab:red", "tab:green", "tab:blue", "tab:purple", "tab:orange"][:n_lab]
     for k in range(n_lab):
         print(f"{names[k]:>11}: share {h['share'][0, k]:.2f} -> {h['share'][-1, k]:.2f}, "
               f"profit/market (last 50 gens) {np.nanmean(h['fitness'][-50:, k]):6.2f}")
@@ -501,34 +555,5 @@ if __name__ == "__main__":
               f"leaderboard spot {np.nanmedian(h['watch_rank'][-50:]):.2f} (0 = top)")
     print("Phase 2 checks passed")
 
-    gens = np.arange(len(h["gap"]))
-    rows = 3 if args.watchers else 2
-    fig, ax = plt.subplots(rows, 2, figsize=(11, 3.5 * rows), sharex=True)
-    ax[0, 0].stackplot(gens, h["share"].T, labels=names, colors=colors, alpha=0.8)
-    ax[0, 0].set_title("population share")
-    ax[0, 0].legend(loc="upper left", fontsize=8)
-    for k in range(n_lab):
-        ax[0, 1].plot(gens, h["fitness"][:, k], color=colors[k], label=names[k])
-    ax[0, 1].axhline(0, color="grey", lw=0.5)
-    ax[0, 1].set_title("mean profit per market (after info cost)")
-    ax[1, 0].plot(gens, h["look"], color="tab:blue", label="forecaster look noise (lead points)")
-    ax[1, 0].plot(gens, h["lag"] / 10, color="tab:red", label="trend lookback / 10")
-    ax[1, 0].legend(fontsize=8)
-    ax[1, 0].set_title("evolved traits (median)")
-    ax[1, 1].plot(gens, h["gap_now"], color="black")
-    ax[1, 1].set_title("price-to-truth gap")
-    if args.watchers:
-        ax[2, 0].stackplot(gens, h["watched"][:, :-1].T, labels=WATCHED[:-1], colors=colors + ["tab:gray"], alpha=0.8)
-        ax[2, 0].legend(loc="upper left", fontsize=7)
-        ax[2, 0].set_title("what the watchers watch (share of watchers)")
-        ax[2, 1].plot(gens, h["watch_lag"] / WATCH_LAG_MAX, label=f"lookback / {WATCH_LAG_MAX} ticks")
-        ax[2, 1].plot(gens, h["watch_ppr"], label="share ranking by profit per risk")
-        ax[2, 1].plot(gens, h["watch_rank"], label="leaderboard spot (0 top, 1 bottom)")
-        ax[2, 1].set_ylim(-0.02, 1.02)
-        ax[2, 1].legend(fontsize=7)
-        ax[2, 1].set_title("watcher traits (median)")
-    for a_ in ax[-1]:
-        a_.set_xlabel("generation")
-    fig.tight_layout()
-    fig.savefig(FIGURES / f"phase2{tag}.png", dpi=120)
+    chart(h, FIGURES / f"phase2{tag}.png")
     print(f"charts saved to figures/phase2{tag}.png and figures/phase3{tag}.png; data in runs/")
